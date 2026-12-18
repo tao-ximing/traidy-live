@@ -94,21 +94,30 @@ function windowsClick({ x, y }, [left, top, width, height], flag, count) {
 // `retarget` on the error says no character reached any window yet, so the
 // caller may hand the new screen back instead of stopping the session.
 async function typeWindowsText(text, driver, check, delay, target) {
-  let sent = false;
+  const total = [...text].length;
+  let typed = 0;
   for (const character of text) {
     await check();
     const now = driver.active();
-    // A known other window before any key may go back to the model; no
-    // window at all is ambiguous.
-    if (!target || now !== target) throw targetChanged(!sent && !!now);
+    // Every character already sent reached `target`: each was checked just
+    // before it went out. A known other window may go back to the model with
+    // that count; no window at all is ambiguous.
+    if (!target || now !== target)
+      throw targetChanged(!!target && !!now, typed, total, target, now);
     await driver.type(character);
-    sent = true;
+    typed++;
     await delay(15);
   }
 }
-function targetChanged(nothingSent) {
+// `retarget`: the new front window is known, so the caller may hand the new
+// screen back. `typed` of `total` characters went to the earlier window.
+function targetChanged(retarget, typed = 0, total = 0, from, to) {
   return Object.assign(Error("Paused · The target changed. Ask again."), {
-    retarget: nothingSent,
+    retarget,
+    typed,
+    total,
+    from,
+    to,
   });
 }
 

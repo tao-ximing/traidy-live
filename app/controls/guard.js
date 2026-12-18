@@ -51,8 +51,12 @@ function repeats(attempt, retry) {
     Math.abs(attempt.y - retry.y) < 5
   );
 }
+// Every check that calls this runs before the step sends any input. `stale`
+// lets the caller hand a fresh screen back instead of ending the session.
 const stale = () => {
-  throw Error("Paused · The target changed. Ask again.");
+  throw Object.assign(Error("Paused · The target changed. Ask again."), {
+    stale: true,
+  });
 };
 
 class Guard {

@@ -118,6 +118,9 @@ function windows() {
   const send = lib.func("uint32_t SendInput(uint32_t, const void *, int)");
   const active = lib.func("void *GetForegroundWindow()");
   const focus = lib.func("int SetForegroundWindow(void *)");
+  const owner = lib.func(
+    "uint32_t GetWindowThreadProcessId(void *, _Out_ uint32_t *)",
+  );
   const held = lib.func("int16_t GetAsyncKeyState(int)");
   const metric = lib.func("int GetSystemMetrics(int)");
   const clip = lib.func("int ClipCursor(const void *)");
@@ -158,6 +161,12 @@ function windows() {
         if ((info.readUInt32LE(324) & 5) === 5) main.push(i);
       }
       return main.length === 1 ? main[0] : null;
+    },
+    // The process that owns a window, or null if Windows can't say.
+    process(handle) {
+      if (!handle) return null;
+      const id = [0];
+      return owner(handle, id) && id[0] ? id[0] : null;
     },
     // Did Windows agree to leave this window out of pictures of the screen?
     leftOut(handle) {

@@ -1469,11 +1469,43 @@ async function keyboardTarget(signal, expected) {
   if (!target) throw targetChanged(false);
   return target;
 }
-// Translated for the bar; `retarget` means no key of this step was sent.
-const targetChanged = (nothingSent) =>
+// Translated for the bar. `retarget`: the new front window is known, so the
+// screen may go back to the model. `typed` of `total` characters of this step
+// already reached the earlier window.
+const targetChanged = (retarget, typed = 0, total = 0, from, to) =>
   Object.assign(Error(tr("Paused · The target changed. Ask again.")), {
-    retarget: nothingSent,
+    retarget,
+    typed,
+    total,
+    from,
+    to,
   });
+// Did the front window move to another window of the same app? That is an app
+// swapping its own window (a splash, a start page, a new document). A person
+// who switches with Alt+Tab, the taskbar or a click usually lands in another
+// app. Linux can't tell, so it never counts there.
+// The process id (Windows) or app pid (macOS) behind a window, for the log.
+function appId(window) {
+  if (!window) return null;
+  if (process.platform === "win32") return driver.process?.(window) ?? null;
+  if (mac) return String(window).split(":")[0];
+  return null;
+}
+// The front window now, where Opensky can name it. Linux returns null.
+function frontNow() {
+  if (process.platform === "win32") return driver.active();
+  if (mac) return frontWindow();
+  return null;
+}
+function sameApp(from, to) {
+  if (!from || !to) return false;
+  if (process.platform === "win32") {
+    const owner = driver.process?.(from);
+    return !!owner && owner === driver.process(to);
+  }
+  if (mac) return String(from).split(":")[0] === String(to).split(":")[0];
+  return false;
+}
 async function execute(steps, localOnly, resolveStep) {
   disarm();
   if (!localOnly) shortcuts.reset();
@@ -1498,6 +1530,7 @@ async function execute(steps, localOnly, resolveStep) {
   };
   for (const [index, step] of steps.entries()) {
     const asked = approvalsAsked;
+    const startFront = localOnly ? null : frontNow();
     try {
       let s = step;
       if (resolveStep) {
@@ -1529,7 +1562,10 @@ async function execute(steps, localOnly, resolveStep) {
       const target =
         a === "type" || a === "press" ? await keyboardTarget(signal) : null;
       // Set once any key of this step has reached a window.
-      let sent = false;
+      // Characters of this step that reached the target. A press or paste is
+      // one unit: it is checked just before and cannot stop halfway.
+      let typed = 0;
+      const total = a === "type" ? [...s.text].length : 0;
       const checkKeys = async () => {
         if (target && process.platform !== "win32") {
           let now;
@@ -1541,13 +1577,15 @@ async function execute(steps, localOnly, resolveStep) {
           }
           // Only a known other window may go back to the model. No window
           // at all is ambiguous and still stops.
-          if (now !== target) throw targetChanged(!sent && !!now);
+          if (now !== target)
+            throw targetChanged(!!now, typed, total, target, now);
         }
         // A focus lookup can itself await a helper. Check takeover again.
         await check();
         if (process.platform === "win32") {
           const now = driver.active();
-          if (now !== target) throw targetChanged(!sent && !!now);
+          if (now !== target)
+            throw targetChanged(!!now, typed, total, target, now);
         }
       };
       // It arrives while the target is checked, and before any question.
@@ -1745,7 +1783,6 @@ async function execute(steps, localOnly, resolveStep) {
           globalShortcut.isRegistered("Escape");
         if (sendEscape) globalShortcut.unregister("Escape");
         try {
-          sent = true;
           await driver.press(s.text, signal);
         } finally {
           if (sendEscape && token === epoch && (busy || voice)) watchEscape();
@@ -1762,7 +1799,6 @@ async function execute(steps, localOnly, resolveStep) {
             await checkKeys();
           },
           send: async () => {
-            sent = true;
             await driver.paste();
             await delay(250);
           },
@@ -1783,8 +1819,8 @@ async function execute(steps, localOnly, resolveStep) {
           ? [s.text]
           : s.text.match(/.{1,60}/gsu)) {
           await checkKeys();
-          sent = true;
           await driver.type(chunk, signal);
+          typed += [...chunk].length;
           await delay(12);
         }
       }
@@ -1793,25 +1829,76 @@ async function execute(steps, localOnly, resolveStep) {
       await verify();
       if (guard.unverified) break;
     } catch (e) {
-      // The front window changed before this step sent any key: nothing went
-      // anywhere unexpected. Stop the batch and hand the new screen back to
-      // the model instead of ending the session. Later steps never run, and
-      // its next request passes every check again. A change after a key was
-      // sent, or in a local command, still stops for the person.
-      // A person who approved this step, or who is moving the mouse or
-      // typing now, decides instead.
-      if (
-        !e.retarget ||
-        localOnly ||
-        token !== epoch ||
-        approvalsAsked !== asked
-      )
+      // The front window changed to another window of the same app between
+      // two keys, with no person involved: the app swapped its own window
+      // (a splash, a start page, a new document). Every key already sent was
+      // checked just before it went out, so it reached the earlier window.
+      // Stop the batch and hand the new screen back to the model instead of
+      // ending the session; its next request passes every check again.
+      // Another app, no window at all, a local command, an approval in this
+      // step, or a person typing or clicking now still stops for the person.
+      // Outside Windows a chunk of text is checked only before it starts, so
+      // there only a change before any key goes back.
+      // A check before any input of this step found the screen or window
+      // no longer as the model saw it.
+      let handBack = false;
+      if ("retarget" in e) {
+        handBack =
+          e.retarget &&
+          sameApp(e.from, e.to) &&
+          // Outside Windows a chunk of text is checked only before it starts.
+          (!e.typed || process.platform === "win32");
+        journal.write("target_change", {
+          index,
+          action: steps[index]?.action,
+          known: e.retarget,
+          sameApp: sameApp(e.from, e.to),
+          fromApp: appId(e.from),
+          toApp: appId(e.to),
+          typed: e.typed,
+          total: e.total,
+          asked: approvalsAsked !== asked,
+        });
+      } else if (e.stale) {
+        const now = localOnly ? null : frontNow();
+        handBack = sameApp(startFront, now);
+        journal.write("target_change", {
+          index,
+          action: steps[index]?.action,
+          source: "guard",
+          sameApp: handBack,
+          fromApp: appId(startFront),
+          toApp: appId(now),
+          asked: approvalsAsked !== asked,
+        });
+      }
+      // Hand the new screen back to the model instead of ending the session
+      // only when the front window stayed in the same app (an app swapping its
+      // own window, a dialog closing, a page still drawing) and no person took
+      // part. Every key already sent was checked just before it went out, so
+      // it reached the earlier window. Later steps never run, and the model's
+      // next request passes every check again. Another app, no window at all,
+      // a local command, an approval in this step, or a person typing or
+      // clicking now still stops for the person.
+      if (!handBack || localOnly || token !== epoch || approvalsAsked !== asked)
         throw e;
       await check();
-      journal.write("retarget", { index, step: steps[index] });
+      journal.write("retarget", {
+        index,
+        step: steps[index],
+        typed: e.typed,
+        total: e.total,
+      });
+      const left = steps.length - index;
+      const why = e.stale
+        ? "the screen no longer matched the image you acted on"
+        : "the active window changed";
+      const sent = e.typed
+        ? `Only the first ${e.typed} of ${e.total} characters were typed, into the earlier window.`
+        : "Nothing from it was typed, pressed or clicked.";
       result = [
         result,
-        `The active window changed before step ${index + 1} sent any key, so nothing was typed or pressed and the remaining steps did not run. Look at the new screen, then continue.`,
+        `NOT DONE: step ${index + 1} (${steps[index]?.action}) and ${left - 1} later step(s) did not run, because ${why}. ${sent} The request is not finished. Look at the new screen and send the steps that are still needed.`,
       ]
         .filter(Boolean)
         .join(" ");

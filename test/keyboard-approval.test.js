@@ -30,7 +30,11 @@ function desktop(platform, reviewMode = "all") {
     },
     press: (key) => state.keys.push([state.focus, key]),
     type: (text) => state.keys.push([state.focus, text]),
-    ...(platform === "win32" && { active: () => state.focus }),
+    ...(platform === "win32" && {
+      active: () => state.focus,
+      // Windows named "<app>-<window>" belong to the same app.
+      process: (window) => window && String(window).split("-")[0],
+    }),
     ...(platform === "linux" && { keyboardTarget: async () => state.focus }),
   };
   const ipcMain = new EventEmitter();
@@ -288,35 +292,108 @@ test("linux still stops when the mouse moves, because there is only one", async 
   assert.equal(desk.keys.length, 1);
 });
 
-// An app swapping its window (a splash, a new document) before any key went
-// out hands the new screen back to the model instead of ending the session.
+// The fake desktop changes on events (a screen capture, a key landing), never
+// on how many times Opensky asks which window is in front.
+// `atCapture` runs when Opensky reads the screen, before any key is sent.
+function onCapture(desk, change) {
+  let changed = false;
+  Object.defineProperty(desk, "frame", {
+    get() {
+      if (!changed) {
+        changed = true;
+        change();
+      }
+      return 1;
+    },
+  });
+}
+// `change` runs once `count` characters have landed.
+function afterKeys(desk, count, change) {
+  const type = desk.driver.type;
+  desk.driver.type = (text) => {
+    type(text);
+    if (desk.keys.length === count) change();
+  };
+}
+const hello = { action: "type", text: "hello" };
+
+// An app swapping its own window (a splash, a new document) goes back to the
+// model with the new screen instead of ending the session.
 test("win32 hands back a window swap that happened before any key", async () => {
   for (const step of [type, press]) {
     const desk = desktop("win32", "never");
-    const fronts = ["editor", "editor-document"];
-    desk.driver.active = () => fronts.shift() ?? "editor-document";
+    onCapture(desk, () => (desk.focus = "editor-document"));
     const result = await desk.act([step, { action: "type", text: "later" }]);
-    assert.match(result, /nothing was typed or pressed/);
+    assert.match(
+      result,
+      /NOT DONE: step 1 \(\w+\) and 1 later step\(s\) did not run, because the active window changed\. Nothing from it was typed/,
+    );
     assert.deepEqual(desk.keys, []);
     assert.deepEqual(desk.approvals, []);
+  }
+});
+test("win32 hands back a window swap in the middle of typing", async () => {
+  const desk = desktop("win32", "never");
+  afterKeys(desk, 2, () => (desk.focus = "editor-document"));
+  const result = await desk.act([hello, { action: "press", text: "enter" }]);
+  assert.match(
+    result,
+    /NOT DONE: step 1 \(type\).*Only the first 2 of 5 characters were typed/,
+  );
+  assert.deepEqual(
+    desk.keys.map(([window, key]) => window + ":" + key),
+    ["editor:h", "editor:e"],
+  );
+});
+test("win32 stops when the front window moves to another app", async () => {
+  // Alt+Tab or a click into another app is a person, not an app swap.
+  for (const when of ["capture", "typing"]) {
+    const desk = desktop("win32", "never");
+    const away = () => (desk.focus = "chat");
+    if (when === "capture") onCapture(desk, away);
+    else afterKeys(desk, 1, away);
+    await assert.rejects(desk.act([hello]), /target changed/);
+    assert(desk.keys.every(([window]) => window === "editor"));
   }
 });
 test("win32 still stops a window swap when a person is involved", async () => {
   // No window at all is ambiguous.
   const empty = desktop("win32", "never");
-  const none = ["editor", null];
-  empty.driver.active = () => none.shift() ?? null;
-  await assert.rejects(empty.act([type]), /target changed/);
+  onCapture(empty, () => (empty.focus = null));
+  await assert.rejects(empty.act([hello]), /target changed/);
   assert.deepEqual(empty.keys, []);
-  // The person is typing while the window changed. On Windows Opensky has
-  // its own pointer, so keys and buttons are how a person takes over.
-  const moved = desktop("win32", "never");
-  const fronts = ["editor", "chat"];
-  moved.driver.active = () => {
-    const now = fronts.shift() ?? "chat";
-    if (now === "chat") moved.driver.typing = () => true;
-    return now;
-  };
-  await assert.rejects(moved.act([type]), /took control/);
-  assert.deepEqual(moved.keys, []);
+  // The person is typing while the window changes. On Windows Opensky has its
+  // own pointer, so keys and buttons are how a person takes over.
+  const typing = desktop("win32", "never");
+  onCapture(typing, () => {
+    typing.focus = "editor-document";
+    typing.driver.typing = () => true;
+  });
+  await assert.rejects(typing.act([hello]), /took control/);
+  assert.deepEqual(typing.keys, []);
+});
+// The screen kept changing after the model's image (a dialog fading out)
+// before any key: hand back in the same app, stop in another one.
+test("win32 hands back a screen that changed before any key, in the same app", async () => {
+  const desk = desktop("win32", "never");
+  let n = 0;
+  Object.defineProperty(desk, "frame", { get: () => n++ });
+  const result = await desk.act([hello]);
+  assert.match(
+    result,
+    /NOT DONE: step 1 \(type\).*no longer matched the image/,
+  );
+  assert.deepEqual(desk.keys, []);
+});
+test("win32 stops a changed screen when another app came to the front", async () => {
+  const desk = desktop("win32", "never");
+  let n = 0;
+  Object.defineProperty(desk, "frame", {
+    get: () => {
+      if (n) desk.focus = "chat";
+      return n++;
+    },
+  });
+  await assert.rejects(desk.act([hello]), /target changed/);
+  assert.deepEqual(desk.keys, []);
 });

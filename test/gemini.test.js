@@ -407,6 +407,35 @@ test("an invalid later call prevents the entire group from running", async (t) =
   await flush();
   assert.deepEqual(actions, []);
 });
+test("the screen sent with a rejection is the one the next action is checked against", async (t) => {
+  // A dialog can appear after the last action's screen was taken. The model
+  // sees it in the screen sent with the rejection and acts on it, so the
+  // safety check must compare against that same screen.
+  const frames = [blue, red],
+    observed = [];
+  const { bot } = setup(t, "gemini", {
+    frame: async () => frames.shift() ?? red,
+    observe: async (frame) => {
+      observed.push(frame);
+      return "";
+    },
+  });
+  const ws = await start(bot);
+  await bot.ask("close it");
+  ws.message({
+    toolCall: {
+      functionCalls: [
+        { ...call, args: { steps: [{ action: "press", text: "alt+f99" }] } },
+      ],
+    },
+  });
+  await flush();
+  await bot.screen.reading;
+  await flush();
+  assert.match(reply(ws)[0].response.output, /Nothing in this call ran/);
+  assert.equal(shown(ws), "cmVk");
+  assert.equal(observed.at(-1), red);
+});
 test("rejected calls count toward the round limit", async (t) => {
   const { bot, actions, errors } = setup(t);
   const ws = await start(bot);

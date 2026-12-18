@@ -698,6 +698,10 @@ class Gemini {
     try {
       const data = await this.screen.update(this.direct);
       if (this.turn !== turn) return;
+      // The model answers from this screen, so check its next step against it.
+      const hint = this.observe && (await this.observe(this.screen.previous));
+      if (this.turn !== turn) return;
+      if (hint) results.at(-1).response.output += "\n" + hint;
       turn.pending = null;
       this.deadline(turn);
       for (const message of this.wire.results(results, data))

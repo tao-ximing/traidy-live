@@ -15,15 +15,15 @@ The same two commands work on Mac. Set `GEMINI_API_KEY` first (see [settings.exa
 
 ## The report
 
-| Deliverable                                  | Markdown                                                                       | PDF                               |
-| -------------------------------------------- | ------------------------------------------------------------------------------ | --------------------------------- |
-| Comparison and recommendation (≤2 pages)     | [comparison.md](report/comparison.md)                                          | [PDF](report/pdf/comparison.pdf)  |
-| Safety requirements (1 page)                 | [safety.md](report/safety.md)                                                  | [PDF](report/pdf/safety.pdf)      |
-| Quick start, Mac and Windows                 | [quick-start.md](report/quick-start.md)                                        | [PDF](report/pdf/quick-start.pdf) |
-| What we didn't check or couldn't solve       | [not-checked.md](report/not-checked.md)                                        | [PDF](report/pdf/not-checked.pdf) |
-| Where Traidy's Live and Stop buttons connect | [traidy-hook.md](report/traidy-hook.md), and search `app/main.js` for `TRAIDY` |                                   |
-| Recording, 3-minute cut                      | _link to be added_                                                             |                                   |
-| Recording, full 14 min 54 s                  | _link to be added_                                                             |                                   |
+| Deliverable                                  | Markdown                                                                                           | PDF                               |
+| -------------------------------------------- | -------------------------------------------------------------------------------------------------- | --------------------------------- |
+| Comparison and recommendation (≤2 pages)     | [comparison.md](report/comparison.md)                                                              | [PDF](report/pdf/comparison.pdf)  |
+| Safety requirements (1 page)                 | [safety.md](report/safety.md)                                                                      | [PDF](report/pdf/safety.pdf)      |
+| Quick start, Mac and Windows                 | [quick-start.md](report/quick-start.md)                                                            | [PDF](report/pdf/quick-start.pdf) |
+| What we didn't check or couldn't solve       | [not-checked.md](report/not-checked.md)                                                            | [PDF](report/pdf/not-checked.pdf) |
+| Where Traidy's Live and Stop buttons connect | [traidy-hook.md](report/traidy-hook.md), and search `app/main.js` for `TRAIDY`                     |                                   |
+| Recording, 3-minute cut                      | [Google Drive](https://drive.google.com/file/d/1bGl5jf5oRoCniAoVZcpQCZyL2dAPyYbC/view?usp=sharing) |                                   |
+| Recording, full 14 min 54 s                  | _link to be added_                                                                                 |                                   |
 
 Appendices: [full test report](report/appendix/test-report.md) · [what we changed and why](report/appendix/changes.md) · [Skydive vs. Gemini Live, and whether it can be replicated](report/appendix/skydive-vs-gemini.md)
 

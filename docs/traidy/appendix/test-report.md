@@ -55,6 +55,8 @@ Results are judged from **the final screen in the recording**, not from the mode
 2. **The model can't see clearly:** a 3440-wide screen is scaled to 1440 wide, at most one frame per second. It can't tell which Excel cell is selected or where the cursor is, so cells shift and the bold selection is wrong.
 3. **The model reports success without checking:** 4 times this round. A user who only listens to it would think the task was done.
 
+Underneath all three is **the turn-based inference method**: every step is "act, wait for the result and a new screenshot, decide". That is why each step takes 1 to 1.5 s and why the model often acts on a screen that is already out of date (typing into the wrong place, retyping, missing a dialog that just opened). We did not change it, because Gemini Live does not allow it; Skydive shows that changing it, with the same model, makes steps 17 to 26 times faster at the same accuracy. So it would fix the speed and the stale view, while causes 1 to 3 still need their own fixes ([how it could be done](skydive-vs-gemini.md#can-it-be-replicated)).
+
 The model's reasoning itself is not weak: it notices mistakes and tries another way (it changed approach after every refusal; in T7 it kept looking for a way to separate the numbers).
 
 ## Recording

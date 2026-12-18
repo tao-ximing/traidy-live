@@ -118,13 +118,20 @@ async function waitForRelease(
   for (;;) {
     signal.throwIfAborted();
     const down = [...windowsKeys(held)];
-    if (
-      now() >= deadline ||
-      interrupted() ||
-      [1, 2, 4, 5, 6].some((button) => held(button) < 0) ||
-      down.some((key) => !remaining.has(key))
-    )
-      throw Error("Paused · You took control");
+    const button = [1, 2, 4, 5, 6].find((b) => held(b) < 0);
+    const key = down.find((k) => !remaining.has(k));
+    const reason =
+      now() >= deadline
+        ? "deadline"
+        : interrupted()
+          ? "interrupted"
+          : button != null
+            ? "button:" + button
+            : key != null
+              ? "key:" + key
+              : null;
+    if (reason)
+      throw Object.assign(Error("Paused · You took control"), { reason });
     if (!down.length) return;
     remaining = new Set(down);
     await delay(12);

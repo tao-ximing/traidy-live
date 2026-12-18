@@ -338,6 +338,29 @@ test("an invalid later call prevents the entire group from running", async (t) =
   assert.match(errors[0], /Unsupported action/);
   assert.equal(ws.readyState, 3);
 });
+test("a rejected tool call is logged with the steps the model asked for", async (t) => {
+  const events = [];
+  const { bot, actions } = setup(t, "gemini", {
+    logEvent: (type, data) => events.push({ type, ...data }),
+  });
+  const ws = await start(bot);
+  await bot.ask("test");
+  const bad = [{ action: "drag_file", x: 1, y: 2 }];
+  ws.message({
+    toolCall: {
+      functionCalls: [{ ...call, id: "bad", args: { steps: bad } }],
+    },
+  });
+  await flush();
+  assert.deepEqual(actions, []);
+  const rejected = events.find((e) => e.type === "tool_call_rejected");
+  assert.ok(rejected, "tool_call_rejected was not logged");
+  assert.deepEqual(rejected.calls, [
+    { id: "bad", name: "desktop", steps: bad },
+  ]);
+  assert.match(rejected.error, /Unsupported action/);
+  assert.equal(rejected.turn, 1);
+});
 test("Windows typing pauses spare the live deadline only during input", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const text = "x".repeat(5000);

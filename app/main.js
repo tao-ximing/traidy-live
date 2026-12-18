@@ -2046,16 +2046,31 @@ async function waylandCommand(event, input) {
 async function waitInputRelease(token) {
   const origin = screen.getCursorScreenPoint();
   const window = driver.active?.();
-  await driver.waitForEnterRelease({
-    signal: guard.signal,
-    interrupted: () =>
-      token !== epoch ||
-      bar?.isDestroyed() ||
-      bar?.isFocused() ||
-      !window ||
-      driver.active?.() !== window ||
-      tookMouse(origin, screen.getCursorScreenPoint()),
-  });
+  let why = null;
+  const interrupted = () => {
+    why =
+      token !== epoch
+        ? "cancelled"
+        : bar?.isDestroyed()
+          ? "bar_closed"
+          : bar?.isFocused()
+            ? "bar_focused"
+            : !window
+              ? "no_window"
+              : driver.active?.() !== window
+                ? "window_changed"
+                : tookMouse(origin, screen.getCursorScreenPoint())
+                  ? "mouse"
+                  : null;
+    return why != null;
+  };
+  try {
+    await driver.waitForEnterRelease({ signal: guard.signal, interrupted });
+  } catch (e) {
+    if (e.reason)
+      noteTakeover({ during: "enter_release", reason: e.reason, why });
+    throw e;
+  }
 }
 ipcMain.on("command", (event, input) => {
   if (event.sender !== bar?.webContents || typeof input !== "string") return;

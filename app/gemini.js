@@ -528,18 +528,33 @@ class Gemini {
     if (turn.pending || turn.rounds + calls.length > 20)
       throw Error("Paused. Ask to continue.");
     const ids = new Set();
-    const batches = calls.map((c) => {
-      if (
-        c.name !== "desktop" ||
-        typeof c.id !== "string" ||
-        !c.id ||
-        ids.has(c.id) ||
-        this.seen.has(c.id)
-      )
-        throw Error("Invalid Gemini Live tool call.");
-      ids.add(c.id);
-      return validate(c.args?.steps);
-    });
+    let batches;
+    try {
+      batches = calls.map((c) => {
+        if (
+          c.name !== "desktop" ||
+          typeof c.id !== "string" ||
+          !c.id ||
+          ids.has(c.id) ||
+          this.seen.has(c.id)
+        )
+          throw Error("Invalid Gemini Live tool call.");
+        ids.add(c.id);
+        return validate(c.args?.steps);
+      });
+    } catch (e) {
+      // Record what the model asked for; the error alone can't explain it.
+      this.note("tool_call_rejected", {
+        turn: turn.id,
+        calls: calls.map((c) => ({
+          id: c?.id,
+          name: c?.name,
+          steps: c?.args?.steps,
+        })),
+        error: e.message,
+      });
+      throw e;
+    }
     if (!this.screen.previous)
       throw Error("Waiting for a screen image. Retry your request.");
     // Perceive-to-act: how old the newest frame the model had was when it

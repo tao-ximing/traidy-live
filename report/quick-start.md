@@ -13,7 +13,7 @@ Traidy Live is built on [Opensky](https://github.com/saadkamal/opensky) 0.9.1 (M
    ```
 3. **Model setup**, either way:
    - In the app: **Settings → Use an API key**, paste a Gemini API key. It is stored encrypted on this computer.
-   - As an environment variable, see [settings.example.env](../../settings.example.env): `$env:GEMINI_API_KEY = "<your key>"` in the same terminal.
+   - As an environment variable, see [settings.example.env](../settings.example.env): `$env:GEMINI_API_KEY = "<your key>"` in the same terminal.
 4. **Start (one command):** `npm start`
 5. **Permissions:** Windows asks for the microphone the first time you speak. Allow it. Screen capture and desktop control need no extra permission on Windows.
 6. **Use it:** press <kbd>Ctrl</kbd>+<kbd>Space</kbd> or click the bar, then speak or type the task.

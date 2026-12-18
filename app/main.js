@@ -1164,7 +1164,7 @@ function cancel() {
 // Traidy's future Stop button calls stop(). It ends screen and microphone
 // sharing, closes the live model session, cancels any action in progress and
 // releases the keyboard and pointer. The bar's Stop button, Escape and the tray
-// call the same function. See docs/traidy-hook.md.
+// call the same function. See report/traidy-hook.md.
 // ============================================================================
 function stop(message = "") {
   if (message || busy || voice || live)
@@ -2119,7 +2119,7 @@ ipcMain.handle("voice", async (event, automatic = false) => {
 // bar's microphone button does through the "voice" IPC handler above. It
 // connects the chosen provider (connect()), shares the screen and microphone,
 // and every action then goes through guard.before() and the action log.
-// See docs/traidy-hook.md.
+// See report/traidy-hook.md.
 // ============================================================================
 async function startListening(requested, automatic) {
   if (waylandOnly) throw Error(localOnlyMessage);
@@ -2352,7 +2352,7 @@ ipcMain.on("next", (event, act) => {
 // ===== TRAIDY LIVE HOOK (typed) ==============================================
 // A typed task starts here, the same way the bar's text box does through the
 // "command" IPC handler. Traidy can pass the user's request as input.
-// See docs/traidy-hook.md.
+// See report/traidy-hook.md.
 // ============================================================================
 async function run(input) {
   journal.write("command", { text: input });

@@ -143,6 +143,32 @@ test("only a held Enter waits and takeover prevents dispatch", async (t) => {
   ]);
 });
 
+test("a held Enter waits for focus to land after the bar hands it back", async (t) => {
+  const attempts = [];
+  class Client {
+    constructor(_, callbacks) {
+      this.interrupt = callbacks.cancel;
+    }
+    async ask(text) {
+      attempts.push(text);
+    }
+  }
+  // Windows reports no foreground window for a moment while the bar hides.
+  let calls = 0;
+  const checks = [];
+  const driver = {
+    active: () => (++calls <= 2 ? null : "editor"),
+    enterHeld: () => true,
+    async waitForEnterRelease({ interrupted }) {
+      checks.push(interrupted());
+    },
+  };
+  const command = loadCommand(t, Client, driver, () => ({ x: 0, y: 0 }));
+  await command({}, "Describe the picture");
+  assert.deepEqual(checks, [false]);
+  assert.deepEqual(attempts, ["Describe the picture"]);
+});
+
 test("GNOME asks to share for workflow replay only", async (t) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "workflows-"));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));

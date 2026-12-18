@@ -37,7 +37,15 @@ const {
   languageInstructions,
   whisperLanguage,
 } = require("./languages");
-const { LocalCommands, folders, programs, validate } = require("./commands");
+const {
+  LocalCommands,
+  folders,
+  programs,
+  validate,
+  waitMs,
+  useStartApps,
+} = require("./commands");
+const { StartApps, readStartApps } = require("./start-apps");
 const { windowsApps, openWindowsApp } = require("./windows-apps");
 const Live = require("./realtime");
 const { Gemini } = require("./gemini");
@@ -121,6 +129,7 @@ const {
   watchMovement,
   typeWindowsText,
 } = require("./input-guard");
+const { waitForNewWindow } = require("./launch-wait");
 const { language, translate } = require("./i18n");
 let locale = "en";
 const tr = (text, values) => translate(locale, text, values);
@@ -232,6 +241,24 @@ let toBar = (...message) => bar.webContents.send(...message);
 const ui = (name, data) => bar && !bar.isDestroyed() && toBar("ui", name, data);
 // Append-only action log. Opened when the app is ready; a no-op until then.
 let journal = new Journal(null);
+// Windows Start menu apps that `open` may start. Read at launch and again
+// before a session when the list is a minute old, so new installs show up.
+let startApps = new StartApps();
+let startAppsRead = 0;
+function refreshStartApps() {
+  if (process.platform !== "win32") return;
+  if (performance.now() - startAppsRead < 60000 && startApps.size) return;
+  startAppsRead = performance.now();
+  readStartApps()
+    .then((list) => {
+      startApps = new StartApps(list);
+      useStartApps(startApps);
+      journal.write("start_apps", { count: list.length });
+    })
+    .catch((e) => journal.write("start_apps", { error: e.message }));
+}
+// Counts approval questions, so a step can tell whether a person took part.
+let approvalsAsked = 0;
 // Set when a takeover was already logged with its cause (mouse, keys, focus).
 let takeoverNoted = false;
 const noteTakeover = (data) => {
@@ -367,6 +394,7 @@ const guard = new Guard({
   read: () => media("frame"),
   front: frontApp,
   approve: async (proposal) => {
+    approvalsAsked++;
     let keyboard = false;
     const askedAt = performance.now();
     journal.write("approval_asked", {
@@ -1342,6 +1370,8 @@ async function openProgram(name) {
   if (linux) return driver.launch(name);
   if (process.platform === "win32" && windowsApps.includes(name))
     return openWindowsApp(name);
+  if (process.platform === "win32" && !Object.hasOwn(programs, name))
+    return startApps.launch(name);
   const target = programs[name][mac ? 0 : 1];
   if (mac) await promisify(execFile)("/usr/bin/open", ["-a", target]);
   else if (target.endsWith(".exe"))
@@ -1436,9 +1466,14 @@ async function keyboardTarget(signal, expected) {
   else if (driver.keyboardTarget) target = await driver.keyboardTarget(signal);
   else return null;
   signal.throwIfAborted();
-  if (!target) throw Error(tr("Paused · The target changed. Ask again."));
+  if (!target) throw targetChanged(false);
   return target;
 }
+// Translated for the bar; `retarget` means no key of this step was sent.
+const targetChanged = (nothingSent) =>
+  Object.assign(Error(tr("Paused · The target changed. Ask again.")), {
+    retarget: nothingSent,
+  });
 async function execute(steps, localOnly, resolveStep) {
   disarm();
   if (!localOnly) shortcuts.reset();
@@ -1462,242 +1497,326 @@ async function execute(steps, localOnly, resolveStep) {
     return current;
   };
   for (const [index, step] of steps.entries()) {
-    let s = step;
-    if (resolveStep) {
-      await check();
-      s = await resolveStep(step, check);
-      await check();
-      if (!s) continue;
-      validate([s]);
-    }
-    const a = s.action;
-    if (token !== epoch) throw Error("Cancelled");
-    const pointerInput = a.includes("click") || a === "scroll";
-    if (!["label", "line", "box", "open", "record"].includes(a)) await check();
-    journal.write("action_step", { index, step: s, localOnly });
-    status(doing(s));
-    // Approval may move the pointer. Preserve the original destination for
-    // model clicks that omitted a position. Explicit built-in commands keep
-    // their existing behavior, including the local scroll shortcut.
-    if (!localOnly && a.includes("click") && s.x == null) {
-      const x = ((last.x - bounds.x) * 1000) / bounds.width,
-        y = ((last.y - bounds.y) * 1000) / bounds.height;
-      if (!(x >= 0 && y >= 0 && x < 1000 && y < 1000))
-        throw Error("Pointer outside the primary display.");
-      s = { ...s, x, y };
-    }
-    // Bind each key step before review. An earlier click may legitimately
-    // select a window, but approval must never transfer to another one.
-    const target =
-      a === "type" || a === "press" ? await keyboardTarget(signal) : null;
-    const checkKeys = async () => {
-      if (
-        target &&
-        process.platform !== "win32" &&
-        (await keyboardTarget(signal, target)) !== target
-      )
-        throw Error(tr("Paused · The target changed. Ask again."));
-      // A focus lookup can itself await a helper. Check takeover again.
-      await check();
-      if (process.platform === "win32" && driver.active() !== target)
-        throw Error(tr("Paused · The target changed. Ask again."));
-    };
-    // It arrives while the target is checked, and before any question.
-    const shown =
-      ownPointer && s.x != null && (a === "move" || pointerInput)
-        ? showPointer(s)
-        : null;
-    const before = localOnly
-      ? {}
-      : await guard.before(s, check, { requireReview: !!resolveStep });
-    if (token !== epoch) throw Error("Cancelled");
-    let arrived = false;
-    const verify = async () => {
-      if (localOnly) return;
+    const asked = approvalsAsked;
+    try {
+      let s = step;
+      if (resolveStep) {
+        await check();
+        s = await resolveStep(step, check);
+        await check();
+        if (!s) continue;
+        validate([s]);
+      }
+      const a = s.action;
       if (token !== epoch) throw Error("Cancelled");
-      const feedback = await guard.after(s, index < steps.length - 1, {
-        arrived,
-        settle: true,
-      });
-      if (feedback) result = [result, feedback].filter(Boolean).join(" ");
-    };
-    if (before.pressed) {
-      tapPointer();
-      await delay(55);
-      await verify();
-      if (guard.unverified) break;
-      continue;
-    }
-    if (["label", "box", "line"].includes(a)) {
-      mark(s);
-      continue;
-    }
-    if (a === "copy_region") {
-      const data = await media("crop", s);
-      await check();
-      const prefix = "data:image/png;base64,";
-      if (!data.startsWith(prefix)) throw Error("Expected a PNG screenshot");
-      const image = new Blob(
-        [Buffer.from(data.slice(prefix.length), "base64")],
-        {
-          type: "image/png",
-        },
-      );
-      await clipboard.write([new ClipboardItem({ "image/png": image })]);
-      result = localOnly ? tr("Screenshot copied") : "Screenshot copied";
-      continue;
-    }
-    if (a === "record") {
-      ui("record", s.seconds);
-      const data = await media("record", s.seconds);
-      if (token !== epoch) return;
-      const file = path.join(
-        app.getPath("videos"),
-        "Opensky-" + Date.now() + ".webm",
-      );
-      await fs.promises.writeFile(file, Buffer.from(data));
-      result = localOnly
-        ? tr(mac ? "Saved to Movies" : "Saved to Videos")
-        : "Saved " + path.basename(file);
-      continue;
-    }
-    if (a === "open") {
-      await openProgram(s.text);
-      if (!localOnly) await delay(220);
-      await verify();
-      if (guard.unverified) break;
-      continue;
-    }
-    if (a === "wait") {
-      await delay(400);
-      continue;
-    }
-    if (mac && !systemPreferences.isTrustedAccessibilityClient(false))
-      throw Error("Allow Accessibility in Settings to control apps.");
-    const p = s.x != null &&
-      (a === "move" || pointerInput) && {
-        x:
-          bounds.x +
-          Math.min(bounds.width - 1, Math.round((s.x * bounds.width) / 1000)),
-        y:
-          bounds.y +
-          Math.min(bounds.height - 1, Math.round((s.y * bounds.height) / 1000)),
+      const pointerInput = a.includes("click") || a === "scroll";
+      if (!["label", "line", "box", "open", "record"].includes(a))
+        await check();
+      journal.write("action_step", { index, step: s, localOnly });
+      status(doing(s));
+      // Approval may move the pointer. Preserve the original destination for
+      // model clicks that omitted a position. Explicit built-in commands keep
+      // their existing behavior, including the local scroll shortcut.
+      if (!localOnly && a.includes("click") && s.x == null) {
+        const x = ((last.x - bounds.x) * 1000) / bounds.width,
+          y = ((last.y - bounds.y) * 1000) / bounds.height;
+        if (!(x >= 0 && y >= 0 && x < 1000 && y < 1000))
+          throw Error("Pointer outside the primary display.");
+        s = { ...s, x, y };
+      }
+      // Bind each key step before review. An earlier click may legitimately
+      // select a window, but approval must never transfer to another one.
+      const target =
+        a === "type" || a === "press" ? await keyboardTarget(signal) : null;
+      // Set once any key of this step has reached a window.
+      let sent = false;
+      const checkKeys = async () => {
+        if (target && process.platform !== "win32") {
+          let now;
+          try {
+            now = await keyboardTarget(signal, target);
+          } catch (e) {
+            e.retarget = false;
+            throw e;
+          }
+          // Only a known other window may go back to the model. No window
+          // at all is ambiguous and still stops.
+          if (now !== target) throw targetChanged(!sent && !!now);
+        }
+        // A focus lookup can itself await a helper. Check takeover again.
+        await check();
+        if (process.platform === "win32") {
+          const now = driver.active();
+          if (now !== target) throw targetChanged(!sent && !!now);
+        }
       };
-    if (ownPointer && (a === "move" || pointerInput)) {
-      // Without a place, it means where the person is pointing.
-      const at = p || (await check());
-      if (p) last = p;
-      await shown;
-      await check();
-      if (pointerInput && visibility.park(at)) await delay(35);
-      if (a.includes("click") && !localOnly) await guard.recheck(before, s);
-      const send = (place) => {
-        if (a === "scroll") return driver.scroll(s.dy);
+      // It arrives while the target is checked, and before any question.
+      const shown =
+        ownPointer && s.x != null && (a === "move" || pointerInput)
+          ? showPointer(s)
+          : null;
+      const before = localOnly
+        ? {}
+        : await guard.before(s, check, { requireReview: !!resolveStep });
+      if (token !== epoch) throw Error("Cancelled");
+      let arrived = false;
+      const verify = async () => {
+        if (localOnly) return;
+        if (token !== epoch) throw Error("Cancelled");
+        const feedback = await guard.after(s, index < steps.length - 1, {
+          arrived,
+          settle: true,
+        });
+        if (feedback) result = [result, feedback].filter(Boolean).join(" ");
+      };
+      if (before.pressed) {
         tapPointer();
-        return driver.click(
-          place,
-          a === "right_click" ? "right" : "left",
-          a === "double_click" ? 2 : 1,
+        await delay(55);
+        await verify();
+        if (guard.unverified) break;
+        continue;
+      }
+      if (["label", "box", "line"].includes(a)) {
+        mark(s);
+        continue;
+      }
+      if (a === "copy_region") {
+        const data = await media("crop", s);
+        await check();
+        const prefix = "data:image/png;base64,";
+        if (!data.startsWith(prefix)) throw Error("Expected a PNG screenshot");
+        const image = new Blob(
+          [Buffer.from(data.slice(prefix.length), "base64")],
+          {
+            type: "image/png",
+          },
         );
-      };
-      if (p && pointerInput) {
-        await pointer.borrow(at, check, send);
-        arrived = true;
-      } else {
-        await pointer.free(check);
-        // Hovering only works while the real pointer stays there.
-        if (pointerInput) await send(pointer.toScreen(at));
-        else await driver.move(pointer.toScreen(at));
+        await clipboard.write([new ClipboardItem({ "image/png": image })]);
+        result = localOnly ? tr("Screenshot copied") : "Screenshot copied";
+        continue;
       }
-    } else if (p) {
-      const start = last;
-      const frames = config.slow ? 16 : 1;
-      for (let i = 1; i <= frames; i++) {
-        await check();
-        last = {
-          x: Math.round(start.x + ((p.x - start.x) * i) / frames),
-          y: Math.round(start.y + ((p.y - start.y) * i) / frames),
-        };
-        await driver.move(compositor ? last : screen.dipToScreenPoint(last));
-        if (frames > 1) await delay(12);
+      if (a === "record") {
+        ui("record", s.seconds);
+        const data = await media("record", s.seconds);
+        if (token !== epoch) return;
+        const file = path.join(
+          app.getPath("videos"),
+          "Opensky-" + Date.now() + ".webm",
+        );
+        await fs.promises.writeFile(file, Buffer.from(data));
+        result = localOnly
+          ? tr(mac ? "Saved to Movies" : "Saved to Videos")
+          : "Saved " + path.basename(file);
+        continue;
       }
-      if (a.includes("click")) await delay(15);
-      if (a.includes("click")) await check();
-    }
-    if (!ownPointer && pointerInput) {
-      if (visibility.park(last)) {
-        await delay(35);
-        await check();
+      if (a === "open") {
+        const front = process.platform === "win32" ? driver.active() : null;
+        await openProgram(s.text);
+        if (process.platform === "win32") {
+          const started = performance.now();
+          const shown = await waitForNewWindow({
+            before: front,
+            active: () => driver.active(),
+            ours: () => bar.isFocused(),
+            check,
+            delay,
+          });
+          journal.write("app_window", {
+            app: s.text,
+            shown,
+            ms: Math.round(performance.now() - started),
+          });
+          if (shown === "timeout")
+            result = [
+              result,
+              s.text + " is still starting. Look again before the next step.",
+            ]
+              .filter(Boolean)
+              .join(" ");
+        }
+        if (!localOnly) await delay(220);
+        await verify();
+        if (guard.unverified) break;
+        // Later steps were planned before the app existed. Hand the new screen
+        // back so the model aims them at the window that actually opened.
+        if (!localOnly && index < steps.length - 1) {
+          const left = steps.length - 1 - index;
+          result = [
+            result,
+            `Opened ${s.text}. The next ${left} step(s) did not run. Look at the new screen, then continue.`,
+          ]
+            .filter(Boolean)
+            .join(" ");
+          break;
+        }
+        continue;
       }
-      if (a.includes("click")) {
-        if (!localOnly) {
-          await guard.recheck(before, s);
+      if (a === "wait") {
+        // Check for takeover while waiting so the person keeps priority.
+        const until = performance.now() + waitMs(s);
+        while (performance.now() < until) {
+          await delay(Math.min(100, until - performance.now()));
           await check();
         }
-        await driver.click(
-          last,
-          a === "right_click" ? "right" : "left",
-          a === "double_click" ? 2 : 1,
-        );
+        continue;
       }
-      if (a === "scroll") {
+      if (mac && !systemPreferences.isTrustedAccessibilityClient(false))
+        throw Error("Allow Accessibility in Settings to control apps.");
+      const p = s.x != null &&
+        (a === "move" || pointerInput) && {
+          x:
+            bounds.x +
+            Math.min(bounds.width - 1, Math.round((s.x * bounds.width) / 1000)),
+          y:
+            bounds.y +
+            Math.min(
+              bounds.height - 1,
+              Math.round((s.y * bounds.height) / 1000),
+            ),
+        };
+      if (ownPointer && (a === "move" || pointerInput)) {
+        // Without a place, it means where the person is pointing.
+        const at = p || (await check());
+        if (p) last = p;
+        await shown;
         await check();
-        await driver.scroll(s.dy);
+        if (pointerInput && visibility.park(at)) await delay(35);
+        if (a.includes("click") && !localOnly) await guard.recheck(before, s);
+        const send = (place) => {
+          if (a === "scroll") return driver.scroll(s.dy);
+          tapPointer();
+          return driver.click(
+            place,
+            a === "right_click" ? "right" : "left",
+            a === "double_click" ? 2 : 1,
+          );
+        };
+        if (p && pointerInput) {
+          await pointer.borrow(at, check, send);
+          arrived = true;
+        } else {
+          await pointer.free(check);
+          // Hovering only works while the real pointer stays there.
+          if (pointerInput) await send(pointer.toScreen(at));
+          else await driver.move(pointer.toScreen(at));
+        }
+      } else if (p) {
+        const start = last;
+        const frames = config.slow ? 16 : 1;
+        for (let i = 1; i <= frames; i++) {
+          await check();
+          last = {
+            x: Math.round(start.x + ((p.x - start.x) * i) / frames),
+            y: Math.round(start.y + ((p.y - start.y) * i) / frames),
+          };
+          await driver.move(compositor ? last : screen.dipToScreenPoint(last));
+          if (frames > 1) await delay(12);
+        }
+        if (a.includes("click")) await delay(15);
+        if (a.includes("click")) await check();
       }
-    }
-    if (a === "press") {
-      await checkKeys();
-      // Otherwise our global stop shortcut intercepts Escape before it
-      // reaches the active app (e.g. leaving a text box in Excalidraw).
-      const sendEscape =
-        s.text.trim().toLowerCase() === "escape" &&
-        globalShortcut.isRegistered("Escape");
-      if (sendEscape) globalShortcut.unregister("Escape");
-      try {
-        await driver.press(s.text, signal);
-      } finally {
-        if (sendEscape && token === epoch && (busy || voice)) watchEscape();
+      if (!ownPointer && pointerInput) {
+        if (visibility.park(last)) {
+          await delay(35);
+          await check();
+        }
+        if (a.includes("click")) {
+          if (!localOnly) {
+            await guard.recheck(before, s);
+            await check();
+          }
+          await driver.click(
+            last,
+            a === "right_click" ? "right" : "left",
+            a === "double_click" ? 2 : 1,
+          );
+        }
+        if (a === "scroll") {
+          await check();
+          await driver.scroll(s.dy);
+        }
       }
-    }
-    if (a === "type" && driver.gnome && !(await driver.typable(s.text)))
-      // Terminals paste from the selection, other apps from the clipboard.
-      await paste(s.text, {
-        places: [clipboard, clipboard.selection],
-        ClipboardItem,
-        signal,
-        beforeSend: async () => {
-          await delay(60);
-          await checkKeys();
-        },
-        send: async () => {
-          await driver.paste();
-          await delay(250);
-        },
-      });
-    else if (a === "type" && process.platform === "win32")
-      await typeWindowsText(
-        s.text,
-        driver,
-        check,
-        (ms) => {
-          if (!localOnly && token === epoch) live?.typingPause?.(ms);
-          return delay(ms);
-        },
-        target,
-      );
-    else if (a === "type") {
-      for (const chunk of linux && !driver.gnome
-        ? [s.text]
-        : s.text.match(/.{1,60}/gsu)) {
+      if (a === "press") {
         await checkKeys();
-        await driver.type(chunk, signal);
-        await delay(12);
+        // Otherwise our global stop shortcut intercepts Escape before it
+        // reaches the active app (e.g. leaving a text box in Excalidraw).
+        const sendEscape =
+          s.text.trim().toLowerCase() === "escape" &&
+          globalShortcut.isRegistered("Escape");
+        if (sendEscape) globalShortcut.unregister("Escape");
+        try {
+          sent = true;
+          await driver.press(s.text, signal);
+        } finally {
+          if (sendEscape && token === epoch && (busy || voice)) watchEscape();
+        }
       }
+      if (a === "type" && driver.gnome && !(await driver.typable(s.text)))
+        // Terminals paste from the selection, other apps from the clipboard.
+        await paste(s.text, {
+          places: [clipboard, clipboard.selection],
+          ClipboardItem,
+          signal,
+          beforeSend: async () => {
+            await delay(60);
+            await checkKeys();
+          },
+          send: async () => {
+            sent = true;
+            await driver.paste();
+            await delay(250);
+          },
+        });
+      else if (a === "type" && process.platform === "win32")
+        await typeWindowsText(
+          s.text,
+          driver,
+          check,
+          (ms) => {
+            if (!localOnly && token === epoch) live?.typingPause?.(ms);
+            return delay(ms);
+          },
+          target,
+        );
+      else if (a === "type") {
+        for (const chunk of linux && !driver.gnome
+          ? [s.text]
+          : s.text.match(/.{1,60}/gsu)) {
+          await checkKeys();
+          sent = true;
+          await driver.type(chunk, signal);
+          await delay(12);
+        }
+      }
+      if (a === "type") guard.wrote(s.text);
+      if (!localOnly) await delay(config.slow ? 250 : 55);
+      await verify();
+      if (guard.unverified) break;
+    } catch (e) {
+      // The front window changed before this step sent any key: nothing went
+      // anywhere unexpected. Stop the batch and hand the new screen back to
+      // the model instead of ending the session. Later steps never run, and
+      // its next request passes every check again. A change after a key was
+      // sent, or in a local command, still stops for the person.
+      // A person who approved this step, or who is moving the mouse or
+      // typing now, decides instead.
+      if (
+        !e.retarget ||
+        localOnly ||
+        token !== epoch ||
+        approvalsAsked !== asked
+      )
+        throw e;
+      await check();
+      journal.write("retarget", { index, step: steps[index] });
+      result = [
+        result,
+        `The active window changed before step ${index + 1} sent any key, so nothing was typed or pressed and the remaining steps did not run. Look at the new screen, then continue.`,
+      ]
+        .filter(Boolean)
+        .join(" ");
+      break;
     }
-    if (a === "type") guard.wrote(s.text);
-    if (!localOnly) await delay(config.slow ? 250 : 55);
-    await verify();
-    if (guard.unverified) break;
   }
   return result;
 }
@@ -1716,6 +1835,7 @@ function connect() {
     );
   clearTimeout(idleTimer);
   if (live) return live;
+  refreshStartApps();
   const mode = provider();
   const key = apiKey();
   if (slots[mode] && mode !== "custom" && !key)
@@ -2045,7 +2165,13 @@ async function waylandCommand(event, input) {
 }
 async function waitInputRelease(token) {
   const origin = screen.getCursorScreenPoint();
-  const window = driver.active?.();
+  // While the bar hides, Windows briefly reports no foreground window. Let
+  // focus land (at most 300 ms) before holding the target to it.
+  let window = driver.active?.();
+  for (let i = 0; !window && i < 15 && token === epoch; i++) {
+    await delay(20);
+    window = driver.active?.();
+  }
   let why = null;
   const interrupted = () => {
     why =
@@ -2265,6 +2391,7 @@ else
     locale = language(app.getPreferredSystemLanguages()[0] || app.getLocale());
     configPath = path.join(app.getPath("userData"), "preferences.json");
     journal = openJournal();
+    refreshStartApps();
     if (driver.gnome) {
       const file = path.join(app.getPath("userData"), "gnome-session");
       driver.portal.token = {

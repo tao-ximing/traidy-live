@@ -10,6 +10,7 @@ const { liveModels } = require("./providers");
 const jpeg = "data:image/jpeg;base64,";
 const frameInterval = 1000;
 const base64Bytes = (data) => Math.floor((data.length * 3) / 4);
+const ids = (calls) => new Set(calls.map((c) => c.id));
 const since = (start) =>
   start == null ? null : Math.round(performance.now() - start);
 
@@ -530,7 +531,7 @@ class Gemini {
     const ids = new Set();
     let batches;
     try {
-      batches = calls.map((c) => {
+      for (const c of calls) {
         if (
           c.name !== "desktop" ||
           typeof c.id !== "string" ||
@@ -540,8 +541,24 @@ class Gemini {
         )
           throw Error("Invalid Gemini Live tool call.");
         ids.add(c.id);
-        return validate(c.args?.steps);
+      }
+      let invalid;
+      batches = calls.map((c) => {
+        try {
+          return validate(c.args?.steps);
+        } catch (e) {
+          invalid ??= e;
+          return null;
+        }
       });
+      if (invalid) {
+        // Steps outside the tool's contract. Nothing runs, and the model is
+        // told why, so it can pick a supported action. A spoken built-in or a
+        // marking request has one exact answer, so it still stops.
+        if (single) throw invalid;
+        invalid.recoverable = true;
+        throw invalid;
+      }
     } catch (e) {
       // Record what the model asked for; the error alone can't explain it.
       this.note("tool_call_rejected", {
@@ -553,6 +570,7 @@ class Gemini {
         })),
         error: e.message,
       });
+      if (e.recoverable) return this.reject(turn, calls, e.message);
       throw e;
     }
     if (!this.screen.previous)
@@ -661,6 +679,38 @@ class Gemini {
       this.note("tool_results_sent", {
         turn: turn.id,
         ids: results.map((r) => r.id),
+      });
+    } catch (e) {
+      if (this.turn === turn) throw e;
+    }
+  }
+  // Answer every call in a rejected group with the reason and a new frame.
+  async reject(turn, calls, reason) {
+    turn.rounds += calls.length;
+    for (const c of calls) this.seen.add(c.id);
+    const output =
+      "Nothing in this call ran: " +
+      reason +
+      ". Change the step: use only the listed actions and shortcuts, and open apps by the name the Start menu shows.";
+    const results = calls.map((c) => ({
+      id: c.id,
+      name: "desktop",
+      response: { output },
+    }));
+    turn.pending = ids(calls);
+    try {
+      const data = await this.screen.update(this.direct);
+      if (this.turn !== turn) return;
+      turn.pending = null;
+      this.deadline(turn);
+      for (const message of this.wire.results(results, data))
+        this.send(message);
+      if (data) this.frameSent(data, "with_result");
+      turn.resultsSentAt = performance.now();
+      this.note("tool_results_sent", {
+        turn: turn.id,
+        ids: results.map((r) => r.id),
+        rejected: true,
       });
     } catch (e) {
       if (this.turn === turn) throw e;

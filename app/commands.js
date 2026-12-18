@@ -1,6 +1,13 @@
 const { quickCommand } = require("./languages");
 const { shortcut } = require("./shortcuts");
 const { windowsApps } = require("./windows-apps");
+const { StartApps } = require("./start-apps");
+// Apps in the Windows Start menu. Filled in by the main process once it has
+// read the list; empty until then and on other platforms.
+let startApps = new StartApps();
+function useStartApps(apps) {
+  startApps = apps;
+}
 const folders = ["desktop", "downloads", "documents", "pictures", "videos"];
 const programs = {
   calendar: ["Calendar", "outlookcal:"],
@@ -246,7 +253,11 @@ const maxSteps = 8;
 const tool = {
   type: "function",
   name: "desktop",
-  description: `Perform 1–${maxSteps} ordered actions per call, including waits. All positions and dimensions use 0 to 1000 on each axis. Inspect the new screen before the next batch.`,
+  description:
+    `Perform 1–${maxSteps} ordered actions per call, including waits. All positions and dimensions use 0 to 1000 on each axis. Inspect the new screen before the next batch.` +
+    (process.platform === "win32"
+      ? " On Windows, open also takes the name of any app shown in the Start menu, such as PowerPoint."
+      : ""),
   parameters: {
     type: "object",
     required: ["steps"],
@@ -276,7 +287,8 @@ const tool = {
             },
             seconds: {
               type: "number",
-              description: "Recording length, 1–15 seconds",
+              description:
+                "record: length, 1–15 seconds. wait: pause, up to 5 seconds",
             },
             effect: {
               type: "string",
@@ -290,6 +302,15 @@ const tool = {
     },
   },
 };
+// How long a wait step lasts. Models wait for slow apps to draw; keep the
+// pause short enough that Stop and takeover still feel immediate.
+const WAIT_MIN_MS = 400;
+const WAIT_MAX_MS = 5000;
+function waitMs({ seconds }) {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds))
+    return WAIT_MIN_MS;
+  return Math.min(WAIT_MAX_MS, Math.max(WAIT_MIN_MS, seconds * 1000));
+}
 function validate(steps) {
   if (!Array.isArray(steps) || !steps.length || steps.length > maxSteps)
     throw Error(`Expected 1–${maxSteps} actions`);
@@ -303,8 +324,12 @@ function validate(steps) {
       throw Error("Invalid text");
     if (a === "open") {
       const name = appName(s.text);
-      if (!appNames.includes(name)) throw Error("Unsupported app");
-      s.text = name;
+      if (appNames.includes(name)) s.text = name;
+      else if (process.platform === "win32") {
+        const { app, reason } = startApps.find(s.text);
+        if (!app) throw Error("Unsupported app. " + reason);
+        s.text = app.name;
+      } else throw Error("Unsupported app");
     }
     if (a === "press") {
       s.text = normalizeShortcut(s.text);
@@ -345,6 +370,8 @@ module.exports = {
   programs,
   folders,
   validate,
+  waitMs,
+  useStartApps,
   tool,
   maxSteps,
 };

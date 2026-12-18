@@ -258,7 +258,12 @@ test("LocalVision stops after a second rejected batch without acting", async () 
   );
   await client.ask("open youtube");
   assert.deepEqual(acted, []);
-  assert.deepEqual(errors, ["Unsupported app"]);
+  // Windows also names why: the app is not in its Start menu.
+  assert.deepEqual(errors, [
+    process.platform === "win32"
+      ? 'Unsupported app. "YouTube" is not in the Start menu'
+      : "Unsupported app",
+  ]);
 });
 
 test("LocalVision keeps a cancelled turn silent and translates timeouts", async () => {

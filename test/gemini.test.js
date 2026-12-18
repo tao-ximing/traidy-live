@@ -334,9 +334,44 @@ test("an invalid later call prevents the entire group from running", async (t) =
     },
   });
   await flush();
+  await bot.screen.reading;
+  await flush();
   assert.deepEqual(actions, []);
-  assert.match(errors[0], /Unsupported action/);
-  assert.equal(ws.readyState, 3);
+  // The model hears why nothing ran and can try another way.
+  assert.deepEqual(errors, []);
+  assert.equal(ws.readyState, 1);
+  const replies = ws.sent.at(-1).toolResponse.functionResponses;
+  assert.deepEqual(
+    replies.map((r) => r.id),
+    ["one", "two"],
+  );
+  for (const r of replies) {
+    assert.match(r.response.output, /Nothing in this call ran/);
+    assert.match(r.response.output, /Unsupported action/);
+  }
+  // A rejected call is never accepted later under the same id.
+  ws.message({ toolCall: { functionCalls: [call] } });
+  await flush();
+  assert.deepEqual(actions, []);
+});
+test("rejected calls count toward the round limit", async (t) => {
+  const { bot, actions, errors } = setup(t);
+  const ws = await start(bot);
+  await bot.ask("test");
+  for (let i = 0; i < 21; i++) {
+    ws.message({
+      toolCall: {
+        functionCalls: [
+          { ...call, id: "bad" + i, args: { steps: [{ action: "unknown" }] } },
+        ],
+      },
+    });
+    await flush();
+    await bot.screen?.reading;
+    await flush();
+  }
+  assert.deepEqual(actions, []);
+  assert.match(errors[0], /Ask to continue/);
 });
 test("a rejected tool call is logged with the steps the model asked for", async (t) => {
   const events = [];

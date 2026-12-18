@@ -8,7 +8,7 @@ const { linux } = require("../app/linux");
 
 // Run the real batch dispatcher and Guard on a desktop with two windows.
 // The screen image is identical when only the keyboard focus changes.
-function desktop(platform) {
+function desktop(platform, reviewMode = "all") {
   const state = {
     focus: "editor",
     frame: 1,
@@ -17,6 +17,7 @@ function desktop(platform) {
     moves: [],
     clicks: [],
     x: 500,
+    reviewMode,
   };
   const driver = {
     typing: () => false,
@@ -72,7 +73,7 @@ function desktop(platform) {
   // Skip native startup and replace only the display, timing and input.
   const boot = compileFunction(
     readFileSync(filename, "utf8") +
-      `\nconfig = { reviewMode: "all" };
+      `\nconfig = { reviewMode: state.reviewMode };
       bar = { isDestroyed: () => false, isFocused: () => false, webContents: { send() {} } };
       visibility = { park: () => false, restore() {} };
       guard.read = async () => String(state.frame);
@@ -285,4 +286,37 @@ test("linux still stops when the mouse moves, because there is only one", async 
   const tab = { action: "press", text: "tab" };
   await assert.rejects(desk.act([tab, tab]), /You took control/);
   assert.equal(desk.keys.length, 1);
+});
+
+// An app swapping its window (a splash, a new document) before any key went
+// out hands the new screen back to the model instead of ending the session.
+test("win32 hands back a window swap that happened before any key", async () => {
+  for (const step of [type, press]) {
+    const desk = desktop("win32", "never");
+    const fronts = ["editor", "editor-document"];
+    desk.driver.active = () => fronts.shift() ?? "editor-document";
+    const result = await desk.act([step, { action: "type", text: "later" }]);
+    assert.match(result, /nothing was typed or pressed/);
+    assert.deepEqual(desk.keys, []);
+    assert.deepEqual(desk.approvals, []);
+  }
+});
+test("win32 still stops a window swap when a person is involved", async () => {
+  // No window at all is ambiguous.
+  const empty = desktop("win32", "never");
+  const none = ["editor", null];
+  empty.driver.active = () => none.shift() ?? null;
+  await assert.rejects(empty.act([type]), /target changed/);
+  assert.deepEqual(empty.keys, []);
+  // The person is typing while the window changed. On Windows Opensky has
+  // its own pointer, so keys and buttons are how a person takes over.
+  const moved = desktop("win32", "never");
+  const fronts = ["editor", "chat"];
+  moved.driver.active = () => {
+    const now = fronts.shift() ?? "chat";
+    if (now === "chat") moved.driver.typing = () => true;
+    return now;
+  };
+  await assert.rejects(moved.act([type]), /took control/);
+  assert.deepEqual(moved.keys, []);
 });

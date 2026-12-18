@@ -91,14 +91,25 @@ function windowsClick({ x, y }, [left, top, width, height], flag, count) {
 // Notepad can repeat the last VK_PACKET character in a burst. Give the
 // receiving window time to process each code point, including surrogate pairs.
 // The caller must supply the window selected before any approval wait.
+// `retarget` on the error says no character reached any window yet, so the
+// caller may hand the new screen back instead of stopping the session.
 async function typeWindowsText(text, driver, check, delay, target) {
+  let sent = false;
   for (const character of text) {
     await check();
-    if (!target || driver.active() !== target)
-      throw Error("Paused · The target changed. Ask again.");
+    const now = driver.active();
+    // A known other window before any key may go back to the model; no
+    // window at all is ambiguous.
+    if (!target || now !== target) throw targetChanged(!sent && !!now);
     await driver.type(character);
+    sent = true;
     await delay(15);
   }
+}
+function targetChanged(nothingSent) {
+  return Object.assign(Error("Paused · The target changed. Ask again."), {
+    retarget: nothingSent,
+  });
 }
 
 // Windows fires on key down. Only keys held at the first sample may
@@ -155,6 +166,7 @@ module.exports = {
   windowsTyping,
   windowsClick,
   typeWindowsText,
+  targetChanged,
   waitForApprovalRelease,
   waitForEnterRelease,
 };

@@ -220,6 +220,8 @@ class Guard {
         ? hit(await (observation.map ??= this.map()), step.x, step.y)
         : null;
     signal.throwIfAborted();
+    // Whether this click's target has a name here. Only the yes or no is kept.
+    this.clickKnown = click ? Boolean(item?.name) : null;
     if (mutates(step)) {
       this.attempt = signature(step, item);
       if (repeats(this.attempt, this.retry))

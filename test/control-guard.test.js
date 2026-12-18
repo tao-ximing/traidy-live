@@ -212,6 +212,17 @@ test("Chinese pointing leaves ambiguous, stale and compound requests alone", asy
   assert.equal(await guard.point("指出静音按钮", "fr"), false);
   assert.equal(reads, 0);
 });
+test("a click reports whether its target could be named, never the name", async () => {
+  const { guard } = setup({ reviewMode: () => "never" });
+  await guard.observe("before");
+  await guard.before({ ...click, x: 50, y: 50 }, noop);
+  assert.equal(guard.clickKnown, false);
+  await guard.observe("before");
+  await guard.before(click, noop);
+  assert.equal(guard.clickKnown, true);
+  await guard.before({ action: "scroll", dy: 3 }, noop);
+  assert.equal(guard.clickKnown, null);
+});
 test("centered navigation buttons require approval before native activation", async () => {
   const { guard, events } = setup({ screen: ["before", "after"] });
   await guard.observe("before");

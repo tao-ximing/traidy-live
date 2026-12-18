@@ -1596,6 +1596,14 @@ async function execute(steps, localOnly, resolveStep) {
       const before = localOnly
         ? {}
         : await guard.before(s, check, { requireReview: !!resolveStep });
+      // Counts how many clicks would be asked about if an unnamed target
+      // always needed approval. Logs yes or no only, never the name.
+      if (!localOnly && guard.clickKnown != null)
+        journal.write("click_target", {
+          index,
+          known: guard.clickKnown,
+          effect: s.effect,
+        });
       if (token !== epoch) throw Error("Cancelled");
       let arrived = false;
       const verify = async () => {

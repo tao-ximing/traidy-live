@@ -61,7 +61,7 @@ The model's reasoning itself is not weak: it notices mistakes and tries another 
 
 ## Recording
 
-A [3-minute cut](https://drive.google.com/file/d/1bGl5jf5oRoCniAoVZcpQCZyL2dAPyYbC/view?usp=sharing) shows nine of these clips, successes and failures, with each result captioned. The recording is **14 min 54 s, longer than the 3-minute limit.** To show what really happens, all seven tasks ran once typed and once spoken, and failures and retries were kept. A 3-minute cut could only show the successful parts and would suggest a much higher success rate, so we did not cut it. Jump to each task:
+The [recording](https://drive.google.com/file/d/1bGl5jf5oRoCniAoVZcpQCZyL2dAPyYbC/view?usp=sharing) (2 min 57 s) is cut from a 14 min 54 s session in which all seven tasks ran once typed and once spoken. It keeps failures as well as successes: nine clips, each captioned with the task, the result and any speed-up. Where each task sits in the full session:
 
 | Time  | Task                                                | Result                                 |
 | ----- | --------------------------------------------------- | -------------------------------------- |

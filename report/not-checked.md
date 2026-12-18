@@ -8,4 +8,3 @@
 - The Live and Stop hooks are marked in the code ([how](traidy-hook.md)) but not yet moved out of the window code into their own module.
 - No perceive-to-act benchmark script: the log has per-step timings, but nothing reports the median and slowest as asked.
 - The dependency audit, packaging and signing were not run, and there is no double-click installer for our version.
-- The recording is 14 min 54 s, longer than the 3-minute limit ([why](appendix/test-report.md#recording)).

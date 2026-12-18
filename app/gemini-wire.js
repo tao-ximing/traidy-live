@@ -67,11 +67,35 @@ function google(key, model, preferences) {
         },
       },
     ],
+    // Gemini reads an image inside a tool reply at low detail: on a real
+    // start screen it missed a 30 px tile 4 times in 5, while the same frame
+    // sent as a user turn hit it every time. So the reply only records the
+    // outcome, silently, and the new screen follows as an ordered user turn
+    // that the model answers.
     results: (calls, data, finished = false) => {
-      if (finished) for (const call of calls) call.scheduling = "SILENT";
-      else
-        calls.at(-1).parts = [{ inlineData: { mimeType: "image/jpeg", data } }];
-      return [{ toolResponse: { functionResponses: calls } }];
+      const silent = finished || !!data;
+      const replies = calls.map((call) =>
+        silent ? { ...call, scheduling: "SILENT" } : call,
+      );
+      const messages = [{ toolResponse: { functionResponses: replies } }];
+      if (data && !finished)
+        messages.push({
+          clientContent: {
+            turns: [
+              {
+                role: "user",
+                parts: [
+                  { inlineData: { mimeType: "image/jpeg", data } },
+                  {
+                    text: "This is the screen after your last desktop call. Continue the request.",
+                  },
+                ],
+              },
+            ],
+            turnComplete: true,
+          },
+        });
+      return messages;
     },
     read(e) {
       const content = e.serverContent;

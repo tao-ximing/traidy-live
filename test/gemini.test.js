@@ -72,6 +72,13 @@ function setup(t, provider = "gemini", options = {}) {
   t.after(() => bot.close());
   return { bot, actions, answers, errors, status, cancelled: () => cancelled };
 }
+// The newest tool reply, wherever it sits among the sent messages.
+const reply = (ws) =>
+  ws.sent.findLast((s) => s.toolResponse).toolResponse.functionResponses;
+// The screen image of the newest ordered user turn.
+const shown = (ws) =>
+  ws.sent.findLast((s) => s.clientContent).clientContent.turns[0].parts[0]
+    .inlineData.data;
 async function start(bot) {
   const ready = bot.voiceReady();
   const ws = bot.ws;
@@ -140,13 +147,65 @@ test("Gemini pairs controls with the typed turn and final tool image", async (t)
   await flush();
   assert.deepEqual(observed, [blue, red]);
   assert.deepEqual(actions, [label, second]);
-  const results = ws.sent.at(-1).toolResponse.functionResponses;
+  const results = reply(ws);
   assert.deepEqual(
     results.map((r) => r.response.output),
     ["Executed", "Executed\nred controls"],
   );
-  assert.equal(results.at(-1).parts[0].inlineData.data, "cmVk");
+  assert.equal(shown(ws), "cmVk");
   assert.deepEqual(errors, []);
+});
+
+test("Gemini sees the screen after an action as its own user turn, at full detail", async (t) => {
+  for (const source of ["voice", "text"]) {
+    let view = blue;
+    const { bot, actions, answers, errors } = setup(t, "gemini", {
+      frame: async () => view,
+      act: async (steps) => {
+        actions.push(steps);
+        view = red;
+        return "Executed";
+      },
+    });
+    const ws = await start(bot);
+    if (source === "voice") {
+      bot.audio(Buffer.alloc(640));
+      await flush();
+      ws.message({ voiceActivity: { type: "ACTIVITY_END" } });
+    } else await bot.ask("Open the new document");
+    ws.message({ toolCall: { functionCalls: [call] } });
+    ws.message({ serverContent: { turnComplete: true } });
+    await flush();
+    await bot.screen.reading;
+    await flush();
+    assert.deepEqual(actions, [label], source);
+    // An image inside a tool reply is read at low detail, so the reply
+    // carries only text and stays silent...
+    const at = ws.sent.findLastIndex((s) => s.toolResponse);
+    const [result] = ws.sent[at].toolResponse.functionResponses;
+    assert.equal(result.id, call.id);
+    assert.equal(result.scheduling, "SILENT");
+    assert.equal(result.parts, undefined);
+    // ...and the new screen follows as an ordered turn the model answers.
+    const turn = ws.sent[at + 1]?.clientContent;
+    assert.ok(turn, source);
+    assert.equal(turn.turnComplete, true);
+    assert.equal(turn.turns[0].role, "user");
+    assert.deepEqual(turn.turns[0].parts[0], {
+      inlineData: { mimeType: "image/jpeg", data: "cmVk" },
+    });
+    assert.match(turn.turns[0].parts[1].text, /screen after/i);
+    assert.equal(ws.sent.length, at + 2);
+    // The model's answer to that turn still closes the request.
+    ws.message({
+      serverContent: {
+        outputTranscription: { text: "Opened." },
+        turnComplete: true,
+      },
+    });
+    assert.deepEqual(answers, ["Opened."], source);
+    assert.deepEqual(errors, [], source);
+  }
 });
 
 test("Gemini audio keeps its initial control lookup local and skips idle video", async (t) => {
@@ -170,10 +229,7 @@ test("Gemini audio keeps its initial control lookup local and skips idle video",
   ]);
   assert.deepEqual(actions, [label]);
   assert(!JSON.stringify(ws.sent).includes("private controls"));
-  assert.equal(
-    ws.sent.at(-1).toolResponse.functionResponses[0].response.output,
-    "Executed\nupdated controls",
-  );
+  assert.equal(reply(ws)[0].response.output, "Executed\nupdated controls");
 });
 
 test("stale Gemini calls cannot act or finish a typed request during its control lookup", async (t) => {
@@ -261,11 +317,8 @@ test("live video suppresses duplicate frames and keeps streaming while a tool ru
   await bot.screen.reading;
   await flush();
   assert.equal(videos().length, 2);
-  assert.equal(ws.sent.at(-1).toolResponse.functionResponses[0].id, call.id);
-  assert.equal(
-    ws.sent.at(-1).toolResponse.functionResponses[0].parts[0].inlineData.data,
-    "cmVk",
-  );
+  assert.equal(reply(ws)[0].id, call.id);
+  assert.equal(shown(ws), "cmVk");
   ws.message({
     serverContent: {
       outputTranscription: { text: "Applied." },
@@ -340,7 +393,7 @@ test("an invalid later call prevents the entire group from running", async (t) =
   // The model hears why nothing ran and can try another way.
   assert.deepEqual(errors, []);
   assert.equal(ws.readyState, 1);
-  const replies = ws.sent.at(-1).toolResponse.functionResponses;
+  const replies = reply(ws);
   assert.deepEqual(
     replies.map((r) => r.id),
     ["one", "two"],
@@ -902,10 +955,7 @@ test("a fresh tool ID cannot repeat a desktop input within a turn, but the next 
   await scroll("a", step);
   await scroll("b", { dy: 600, action: "scroll" });
   assert.equal(actions.length, 1);
-  assert.match(
-    ws.sent.at(-1).toolResponse.functionResponses[0].response.output,
-    /duplicate was skipped/,
-  );
+  assert.match(reply(ws)[0].response.output, /duplicate was skipped/);
   await scroll("c", step);
   assert.equal(actions.length, 1);
   assert.match(answers.at(-1), /Paused/);

@@ -1,9 +1,15 @@
 name: CI
+# Runs only when started by hand (Actions -> CI -> Run workflow, or
+# `gh workflow run ci.yml -f platforms=windows`). Pushes don't run it: work
+# is pushed in small steps and checked once when a milestone is done.
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
+    inputs:
+      platforms:
+        description: Platforms to check
+        type: choice
+        options: [windows, all]
+        default: windows
 
 permissions:
   contents: read
@@ -20,10 +26,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Windows is the target platform: every push runs it. macOS and Linux
-        # run only when started by hand (Actions -> CI -> Run workflow), so the
-        # Mac path is checked once, deliberately, when it is ready.
-        os: ${{ github.event_name == 'workflow_dispatch' && fromJSON('["windows-latest","macos-latest","ubuntu-22.04"]') || fromJSON('["windows-latest"]') }}
+        # "windows" checks the tested platform; "all" adds macOS and Linux
+        # once the Mac path is ready.
+        os: ${{ inputs.platforms == 'all' && fromJSON('["windows-latest","macos-latest","ubuntu-22.04"]') || fromJSON('["windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

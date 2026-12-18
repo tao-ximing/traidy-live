@@ -53,6 +53,7 @@ test("truncated JSON text never reaches the final answer or history", async () =
   assert.deepEqual(errors, ["The model sent an invalid response."]);
 });
 
+let calls = 0;
 function toolResponse(args, finish_reason) {
   return Response.json({
     choices: [
@@ -62,7 +63,8 @@ function toolResponse(args, finish_reason) {
           role: "assistant",
           tool_calls: [
             {
-              id: "call-1",
+              // A model names each call afresh, also when it repeats one.
+              id: "call-" + ++calls,
               type: "function",
               function: { name: "desktop", arguments: args },
             },
@@ -334,4 +336,57 @@ test("a stream that outlasts the request deadline reports a timeout", async () =
   client.tr = (text, values) => translate("zh-Hans", text, values);
   await client.ask("What is on screen?");
   assert.deepEqual(errors, ["Custom gateway 响应超时。请重试。"]);
+});
+
+test("steps outside the tool contract go back to the model instead of ending the request", async () => {
+  const errors = [],
+    answers = [],
+    acted = [],
+    told = [];
+  const call = (id, steps) =>
+    Response.json({
+      choices: [
+        {
+          message: {
+            role: "assistant",
+            tool_calls: [
+              {
+                id,
+                type: "function",
+                function: {
+                  name: "desktop",
+                  arguments: JSON.stringify({ steps }),
+                },
+              },
+            ],
+          },
+        },
+      ],
+    });
+  // The fake model answers from what it is sent, not from a call count.
+  const client = makeClient(async (_url, { body }) => {
+    const { messages } = JSON.parse(body);
+    const replies = messages.filter((m) => m.role === "tool");
+    for (const r of replies) told.push(r.content);
+    const last = replies.at(-1)?.content ?? "";
+    if (/Nothing in this call ran/.test(last))
+      return call("call-2", [{ action: "press", text: "ctrl+w" }]);
+    if (replies.length)
+      return Response.json({
+        choices: [{ message: { role: "assistant", content: "Closed." } }],
+      });
+    return call("call-1", [{ action: "press", text: "alt+f9" }]);
+  }, errors);
+  client.act = async (steps) => {
+    acted.push(steps.map((s) => s.text));
+    return "The screen changed.";
+  };
+  client.done = (text) => answers.push(text);
+  await client.ask("Close this window");
+  assert.deepEqual(errors, []);
+  assert.deepEqual(acted, [["ctrl+w"]]);
+  assert.deepEqual(answers, ["Closed."]);
+  assert.ok(
+    told.some((t) => /Nothing in this call ran: Unsupported shortcut/.test(t)),
+  );
 });

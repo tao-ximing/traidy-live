@@ -242,6 +242,7 @@ class LocalVision {
         if (signal.aborted) return;
         if (!text) return noTranscript(this);
         this.partial?.(text);
+        this.heard?.(text);
         const workflow = this.workflow?.(text);
         if (workflow) {
           const result = await workflow;

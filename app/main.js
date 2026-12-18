@@ -1986,6 +1986,8 @@ function connect() {
       guard.observe(frame, share && config.shareControls === true),
     point: (text) => guard.point(text, config.language),
     partial: (text) => ui("partial", text),
+    // The words the local recognizer heard, so a mishearing can be traced.
+    heard: (text) => journal.write("heard", { text }),
     numbers: (text) => {
       const command = numberCommand(text, numbers.active, config.language);
       if (command !== undefined) return navigate(command);

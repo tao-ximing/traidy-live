@@ -1,7 +1,7 @@
 const WebSocket = require("ws");
 const { isDeepStrictEqual } = require("node:util");
 const { setTimeout: delay } = require("node:timers/promises");
-const { validate, local } = require("./commands");
+const { validate, local, rejection } = require("./commands");
 const { matchLabel, readWords } = require("./pointing");
 const { isLoud } = require("./speech");
 const { google, router } = require("./gemini-wire");
@@ -688,10 +688,7 @@ class Gemini {
   async reject(turn, calls, reason) {
     turn.rounds += calls.length;
     for (const c of calls) this.seen.add(c.id);
-    const output =
-      "Nothing in this call ran: " +
-      reason +
-      ". Change the step: use only the listed actions and shortcuts, and open apps by the name the Start menu shows.";
+    const output = rejection(reason);
     const results = calls.map((c) => ({
       id: c.id,
       name: "desktop",

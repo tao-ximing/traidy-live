@@ -311,6 +311,15 @@ function waitMs({ seconds }) {
     return WAIT_MIN_MS;
   return Math.min(WAIT_MAX_MS, Math.max(WAIT_MIN_MS, seconds * 1000));
 }
+// What the model hears when a step falls outside the tool contract. Nothing
+// ran, so it may send a corrected call for the same request.
+function rejection(reason) {
+  return (
+    "Nothing in this call ran: " +
+    reason +
+    ". Change the step: use only the listed actions and shortcuts, and open apps by the name the Start menu shows."
+  );
+}
 function validate(steps) {
   if (!Array.isArray(steps) || !steps.length || steps.length > maxSteps)
     throw Error(`Expected 1–${maxSteps} actions`);
@@ -370,6 +379,7 @@ module.exports = {
   programs,
   folders,
   validate,
+  rejection,
   waitMs,
   useStartApps,
   tool,

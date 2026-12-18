@@ -14,12 +14,15 @@ const speech = endpoint("whisper");
 const json = (data) => Response.json(data);
 const reply = (message) => json({ choices: [{ message }] });
 const clip = "data:audio/wav;base64,YXVkaW8=";
+let calls = 0,
+  lastCall = "";
 const tool = (steps) =>
   reply({
     role: "assistant",
     tool_calls: [
       {
-        id: "test-call",
+        // A model names each call afresh, also when it repeats one.
+        id: (lastCall = "test-call-" + ++calls),
         type: "function",
         function: { name: "desktop", arguments: JSON.stringify({ steps }) },
       },
@@ -151,7 +154,7 @@ test("Whisper gets the audio, the gateway gets text and one fresh image after ea
         assert.equal(messages.at(-1).content[0].text, "Next page please");
         return tool([{ action: "scroll", dy: 600 }]);
       }
-      assert.equal(messages.at(-2).tool_call_id, "test-call");
+      assert.equal(messages.at(-2).tool_call_id, lastCall);
       assert(!options.body.includes("screen1"));
       return reply({ content: "Done" });
     },
@@ -290,4 +293,38 @@ test("a custom provider uses its own base URL and optional API key", async () =>
     await bot.ask("What is on my screen?");
     assert.deepEqual(answers, ["Custom model response"]);
   }
+});
+
+test("the words Whisper heard are reported and stay on the bar until the first action", async () => {
+  const heard = [];
+  let status = "";
+  const shownWhileAsking = [];
+  const bot = client(
+    async (url, options) => {
+      if (url === speech + "/health") return json({ status: "ok" });
+      if (url === speech + "/inference")
+        return json({ text: "Make the title bold." });
+      // What the bar says while the model decides, whichever round this is.
+      shownWhileAsking.push(status);
+      const { messages } = JSON.parse(options.body);
+      return messages.some((m) => m.role === "tool")
+        ? reply({ content: "Done" })
+        : tool([{ action: "press", text: "ctrl+b" }]);
+    },
+    {
+      status: (text) => {
+        status = text;
+      },
+      heard: (text) => heard.push(text),
+      act: async () => {
+        status = "Pressing ctrl+b";
+      },
+      done: () => {},
+    },
+  );
+  await bot.voiceReady();
+  await bot.ask(null, clip);
+  assert.deepEqual(heard, ["Make the title bold"]);
+  assert.match(shownWhileAsking[0], /Make the title bold/);
+  assert.doesNotMatch(shownWhileAsking.at(-1), /Make the title bold/);
 });

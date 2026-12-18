@@ -289,6 +289,7 @@ class Subscription {
       this.voiceTurn = null;
       if (!text) return noTranscript(this);
       this.partial?.(text);
+      this.heard?.(text);
       const workflow = this.workflow?.(text);
       if (workflow) {
         const result = await workflow;

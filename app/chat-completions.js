@@ -2,7 +2,7 @@ const { conversation } = require("./conversation");
 const { Speech, noTranscript } = require("./speech");
 const { readMessage, IncompleteResponseError } = require("./chat-stream");
 const { instructions } = require("./realtime");
-const { tool, validate, LocalCommands } = require("./commands");
+const { tool, validate, rejection, LocalCommands } = require("./commands");
 
 // This check only adds a hint to the displayed answer. Some gateways leave
 // a closing tool tag and an extra brace after the JSON. Never dispatch it.
@@ -86,6 +86,9 @@ class ChatCompletions {
     const endpoint = this.constructor.endpoint ?? this.endpoint;
     const turn = pending?.controller ?? new AbortController();
     this.turn = turn;
+    // What the speech recognizer heard. The person sees these exact words on
+    // the bar until the first action, so a mishearing shows before it acts.
+    let heard = "";
     try {
       if (audio && this.speech.recognize) {
         this.arm();
@@ -94,6 +97,8 @@ class ChatCompletions {
         if (turn.signal.aborted) return;
         if (!text) return noTranscript(this);
         this.partial?.(text);
+        this.heard?.(text);
+        heard = "“" + text + "”";
         const workflow = this.workflow?.(text);
         if (workflow) {
           const result = await workflow;
@@ -134,10 +139,11 @@ class ChatCompletions {
           }
         : { type: "text", text };
       const seen = new Set();
+      let rejected = false;
       for (let i = 0; i < 20; i++) {
         this.arm();
         if (!dialogue) {
-          this.status("Looking…");
+          this.status(heard || "Looking…");
           const url = await this.frame();
           if (turn.signal.aborted) return;
           const hint = this.observe && (await this.observe(url));
@@ -151,7 +157,7 @@ class ChatCompletions {
           ];
           messages.push({ role: "user", content });
         }
-        this.status("Thinking…");
+        this.status(heard || "Thinking…");
         const requestSignal = AbortSignal.any([
           turn.signal,
           AbortSignal.timeout(90000),
@@ -222,7 +228,19 @@ class ChatCompletions {
         } catch {
           throw Error("Invalid tool arguments from " + label + ".");
         }
-        const result = await this.act(validate(parsed?.steps));
+        // Steps outside the tool contract never run. The model is told why
+        // once and sees the screen again, so it can pick a supported action.
+        // A second call outside the contract ends the request with the reason.
+        let steps, refused;
+        try {
+          steps = validate(parsed?.steps);
+        } catch (e) {
+          if (rejected) throw e;
+          rejected = true;
+          refused = rejection(e.message);
+        }
+        heard = "";
+        const result = refused ?? (await this.act(steps));
         if (turn.signal.aborted) return;
         messages.at(-1).content.splice(1);
         messages.push(message, {

@@ -33,6 +33,8 @@ function setup({
   reviewMode,
 } = {}) {
   const events = [];
+  // A screen keeps showing its last picture until something changes it.
+  let shown = "before";
   const guard = new Guard({
     bounds: () => bounds,
     access: new Access(
@@ -49,7 +51,7 @@ function setup({
       },
       120,
     ),
-    read: async () => screen.shift() ?? "before",
+    read: async () => (shown = screen.shift() ?? shown),
     patchMatches: (a, b) => a === b,
     approve: async (proposal) => {
       events.push("ask");
@@ -656,4 +658,44 @@ test("open aliases resolve to listed programs and still run without review", () 
     const [step] = validate([{ action: "open", text }]);
     assert.equal(needsReview(step), false, text);
   }
+});
+test("a target that flashes for a moment and settles back still gets its click", async () => {
+  // Hover and focus effects can flash on a button as windows come and go.
+  // The fake screen shows the flash until enough time has passed, however
+  // many times it is read.
+  let waited = 0;
+  const { guard, events } = setup({ snapshot: () => null });
+  guard.read = async () => (waited >= 200 ? "before" : "flash");
+  guard.delay = async (ms) => {
+    waited += ms;
+  };
+  await guard.observe("before");
+  const result = await guard.before(click, noop);
+  await guard.recheck(result, click);
+  assert.deepEqual(events, ["ask"]);
+});
+test("a target that stays changed still stops the click, without input", async () => {
+  let moved = false;
+  const { guard, events } = setup({ snapshot: () => null });
+  guard.read = async () => (moved ? "moved" : "before");
+  await guard.observe("before");
+  const result = await guard.before(click, noop);
+  moved = true;
+  await assert.rejects(guard.recheck(result, click), /changed/);
+  assert.deepEqual(events, ["ask"]);
+});
+test("a flash on the target right after Allow does not pause the approved step", async () => {
+  let waited = 0;
+  const { guard, events } = setup({
+    snapshot: () => view({ ...button, name: "Delete" }),
+    press: () => true,
+  });
+  guard.read = async () => (waited >= 200 ? "before" : "flash");
+  guard.delay = async (ms) => {
+    waited += ms;
+  };
+  await guard.observe("before");
+  waited = 0;
+  await guard.before(click, noop);
+  assert.ok(events.includes("ask"));
 });

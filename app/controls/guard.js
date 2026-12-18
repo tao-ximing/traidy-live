@@ -53,6 +53,10 @@ function repeats(attempt, retry) {
 }
 // Every check that calls this runs before the step sends any input. `stale`
 // lets the caller hand a fresh screen back instead of ending the session.
+// Hover and focus effects can flash on a target for a moment while windows
+// come and go. Only a change that is still there after this long counts.
+const SETTLE_MS = 100,
+  SETTLE_READS = 5;
 const stale = () => {
   throw Object.assign(Error("Paused · The target changed. Ask again."), {
     stale: true,
@@ -260,11 +264,7 @@ class Guard {
     }
     // A target must still look as it did in the proposal after confirmation.
     // This also protects unlabelled controls and apps with no accessibility API.
-    {
-      const now = await this.read();
-      signal.throwIfAborted();
-      if (!this.patchMatches(frame, now, step)) stale();
-    }
+    if (!(await this.stillMatches(frame, step))) stale();
     await check();
     if (!item) return { frame };
     if (centerButton(step, item)) {
@@ -303,9 +303,20 @@ class Guard {
     const { signal } = this;
     if (target && !(await this.access.run("matches", target))) stale();
     signal.throwIfAborted();
-    const now = await this.read();
-    signal.throwIfAborted();
-    if (!this.patchMatches(frame, now, step)) stale();
+    if (!(await this.stillMatches(frame, step))) stale();
+  }
+  // Reads the screen until the target looks as it did in `frame`, or until a
+  // difference outlasts a brief settle. Nothing is sent meanwhile.
+  async stillMatches(frame, step) {
+    const { signal } = this;
+    for (let i = 1; ; i++) {
+      const now = await this.read();
+      signal.throwIfAborted();
+      if (this.patchMatches(frame, now, step)) return true;
+      if (i >= SETTLE_READS) return false;
+      await this.delay(SETTLE_MS);
+      signal.throwIfAborted();
+    }
   }
   // `arrived` means the pointer was on the target when the click went out. Then
   // an unchanged picture doesn't stop what follows, such as typing into the box

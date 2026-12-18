@@ -151,6 +151,7 @@ function approve(
       },
     });
     let registered = false,
+      stopRaising = () => {},
       ready = 0,
       read = false,
       voice;
@@ -184,6 +185,7 @@ function approve(
       });
       onVisible?.(true);
       panel.showInactive();
+      stopRaising = keepOnTop(panel, () => pending === panel);
       ready = performance.now();
       registered =
         globalKeys &&
@@ -210,6 +212,7 @@ function approve(
       if (pending !== panel) return;
       pending = null;
       clearTimeout(timer);
+      stopRaising();
       signal.removeEventListener("abort", cancel);
       ipcMain.off("opensky:review", respond);
       ipcMain.off("opensky:painted", painted);
@@ -256,7 +259,21 @@ function approve(
       .catch(cancel);
   });
 }
+// Another app can open a window over the question, such as Word's save
+// dialog, and then Allow can't be reached. Raise the question again while it
+// waits. This only changes the order of windows. It never answers.
+function keepOnTop(panel, waiting, every = 400, timers = globalThis) {
+  const raise = () => {
+    if (panel.isDestroyed() || !waiting()) return;
+    panel.setAlwaysOnTop(true, "screen-saver");
+    panel.moveTop();
+  };
+  raise();
+  const id = timers.setInterval(raise, every);
+  return () => timers.clearInterval(id);
+}
 module.exports = {
+  keepOnTop,
   approve,
   patchMatches,
   reviewing: () => !!pending,

@@ -8,6 +8,7 @@ const {
   windowsTyping,
   windowsClick,
   typeWindowsText,
+  windowsKeystrokes,
   waitForApprovalRelease,
   waitForEnterRelease,
 } = require("../app/input-guard");
@@ -313,4 +314,26 @@ test("Windows retries transient stick drift once and requires an exact final cur
     else assert.throws(click, /off target/);
     assert.deepEqual(moves, Array(attempts).fill(point(-1000, 600)));
   }
+});
+
+test("a typed line break reaches Windows apps as Enter, once per line", async () => {
+  // Apps such as Notepad drop a line feed sent as a Unicode character.
+  assert.deepEqual(windowsKeystrokes("1\n2\r\n3\r4"), [
+    [49, true],
+    [13, false],
+    [50, true],
+    [13, false],
+    [51, true],
+    [13, false],
+    [52, true],
+  ]);
+  const sent = [];
+  await typeWindowsText(
+    "a\r\nb",
+    { active: () => 1n, type: (value) => sent.push(value) },
+    () => {},
+    () => {},
+    1n,
+  );
+  assert.deepEqual(sent, ["a", "\n", "b"]);
 });

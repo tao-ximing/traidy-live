@@ -5,6 +5,7 @@ const {
   windowsClick,
   waitForApprovalRelease,
   waitForEnterRelease,
+  windowsKeystrokes,
 } = require("./input-guard");
 const { normalizeShortcut } = require("./commands");
 const mac = process.platform === "darwin";
@@ -200,8 +201,8 @@ function windows() {
     scroll: (dy) => mouse(2048, 0, 0, -dy >>> 0, 0),
     key: (code, down) => key(code, down),
     type(value) {
-      for (let i = 0; i < value.length; i++)
-        for (const down of [true, false]) key(value.charCodeAt(i), down, true);
+      for (const [code, unicode] of windowsKeystrokes(value))
+        for (const down of [true, false]) key(code, down, unicode);
     },
   };
 }

@@ -93,7 +93,20 @@ function windowsClick({ x, y }, [left, top, width, height], flag, count) {
 // The caller must supply the window selected before any approval wait.
 // `retarget` on the error says no character reached any window yet, so the
 // caller may hand the new screen back instead of stopping the session.
+// Windows keystrokes for typed text: [code, unicode]. Apps such as Notepad
+// drop a line feed sent as a Unicode character, so each line break is Enter.
+function windowsKeystrokes(value) {
+  const strokes = [];
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code === 13 && value.charCodeAt(i + 1) === 10) continue;
+    strokes.push(code === 10 || code === 13 ? [13, false] : [code, true]);
+  }
+  return strokes;
+}
 async function typeWindowsText(text, driver, check, delay, target) {
+  // One line break is one Enter, whichever way the model wrote it.
+  text = text.replace(/\r\n/g, "\n");
   const total = [...text].length;
   let typed = 0;
   for (const character of text) {
@@ -175,6 +188,7 @@ module.exports = {
   windowsTyping,
   windowsClick,
   typeWindowsText,
+  windowsKeystrokes,
   targetChanged,
   waitForApprovalRelease,
   waitForEnterRelease,

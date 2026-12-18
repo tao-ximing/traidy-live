@@ -33,7 +33,8 @@
     "assets": "node scripts/assets.js && node scripts/start.js scripts/covers.js",
     "demo-previews": "node scripts/start.js scripts/demo-previews.js",
     "screenshots": "node scripts/start.js scripts/screenshots.js",
-    "costs": "node scripts/costs.js"
+    "costs": "node scripts/costs.js",
+    "log:verify": "node scripts/verify-log.js"
   },
   "build": {
     "appId": "app.opensky.desktop",

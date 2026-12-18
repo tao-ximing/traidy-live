@@ -91,6 +91,8 @@ function google(key, model, preferences) {
         done:
           content?.turnComplete && content.interactionStatus !== "IN_PROGRESS",
         error: !!e.error,
+        usage: e.usageMetadata,
+        resumable: e.sessionResumptionUpdate?.resumable,
       };
     },
   };

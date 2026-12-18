@@ -41,6 +41,9 @@ const { LocalCommands, folders, programs, validate } = require("./commands");
 const { windowsApps, openWindowsApp } = require("./windows-apps");
 const Live = require("./realtime");
 const { Gemini } = require("./gemini");
+const { openActionLog } = require("./action-log");
+const { loadRates } = require("./usage");
+const { Journal } = require("./journal");
 const LocalVision = require("./local-vision");
 const MiniCPM = require("./minicpm");
 const { Vercel, CustomGateway, gatewayModels } = require("./vercel");
@@ -227,6 +230,45 @@ let config = {},
   startedAtLogin = false;
 let toBar = (...message) => bar.webContents.send(...message);
 const ui = (name, data) => bar && !bar.isDestroyed() && toBar("ui", name, data);
+// Append-only action log. Opened when the app is ready; a no-op until then.
+let journal = new Journal(null);
+// Set when a takeover was already logged with its cause (mouse, keys, focus).
+let takeoverNoted = false;
+const noteTakeover = (data) => {
+  takeoverNoted = true;
+  journal.write("user_takeover", data);
+};
+function openJournal() {
+  const userData = app.getPath("userData");
+  try {
+    const log = openActionLog({ dir: path.join(userData, "logs") });
+    const rates = loadRates([
+      process.env.OPENSKY_PRICING_FILE,
+      path.join(userData, "pricing.json"),
+    ]);
+    const next = new Journal(log, rates);
+    const primaryId = screen.getPrimaryDisplay().id;
+    next.write("app_start", {
+      version: app.getVersion(),
+      packaged: app.isPackaged,
+      platform: process.platform,
+      osRelease: require("node:os").release(),
+      arch: process.arch,
+      electron: process.versions.electron,
+      locale,
+      displays: screen.getAllDisplays().map((d) => ({
+        bounds: d.bounds,
+        scale: d.scaleFactor,
+        primary: d.id === primaryId,
+      })),
+      logFile: log.file,
+    });
+    return next;
+  } catch (e) {
+    console.error("Could not open the action log:", e.message);
+    return new Journal(null);
+  }
+}
 // What the menu says while something happens.
 let doingNow = "";
 const status = (text) => {
@@ -235,6 +277,10 @@ const status = (text) => {
 };
 // Show how a request ended: “done”, “reply”, “paused”, “missed” or “notice”.
 function end(kind, data) {
+  journal.write("request_end", {
+    kind,
+    message: typeof data === "string" ? originals.get(data) || data : data,
+  });
   ui("end", {
     kind,
     ...(kind === "notice" ? { notice: data } : { text: data }),
@@ -259,8 +305,12 @@ function problem(message) {
     if (!answered || answered.why === "stop") return;
     return end("notice", unanswered(answered.why, answered.effect, tr));
   }
-  if (original === "Paused · You took control")
+  if (original === "Paused · You took control") {
+    // Input guard and pointer waits throw this without saying which input.
+    if (!takeoverNoted) journal.write("user_takeover", { during: "guard" });
+    takeoverNoted = false;
     return end("paused", tr("Paused. You took over."));
+  }
   // There is nothing to carry on, set up or switch to in local-only mode.
   if (waylandOnly)
     return end("notice", {
@@ -318,6 +368,12 @@ const guard = new Guard({
   front: frontApp,
   approve: async (proposal) => {
     let keyboard = false;
+    const askedAt = performance.now();
+    journal.write("approval_asked", {
+      step: proposal.step,
+      kind: proposal.kind ?? null,
+      target: proposal.item?.name ?? proposal.item?.label ?? null,
+    });
     const spoken = await canHearAnswer(proposal.signal);
     const allowed = await approve(proposal, tr, {
       locale,
@@ -350,6 +406,11 @@ const guard = new Guard({
           tookMouse(origin, screen.getCursorScreenPoint()),
       });
     }
+    journal.write("approval_answer", {
+      allowed: !!allowed,
+      via: keyboard ? "keyboard" : (answered?.why ?? null),
+      waitedMs: Math.round(performance.now() - askedAt),
+    });
     // The click on Allow belongs to the review. Subsequent input still pauses.
     if (allowed && driver.gnome && !proposal.signal.aborted)
       await driver.reviewed();
@@ -1023,6 +1084,7 @@ function watchEscape() {
   if (!globalShortcut.isRegistered("Escape"))
     globalShortcut.register("Escape", () => {
       const now = Date.now();
+      journal.write("escape", { second: now - escapeTime < 1000 });
       if (now - escapeTime < 1000) {
         stop();
         bar.hide();
@@ -1071,6 +1133,12 @@ function cancel() {
   if (!numbers.active) clearOverlay();
 }
 function stop(message = "") {
+  if (message || busy || voice || live)
+    journal.write("stop", {
+      message: originals.get(message) || message || undefined,
+      busy,
+      voice,
+    });
   numbers.clear();
   shortcuts.reset();
   clearTimeout(idleTimer);
@@ -1157,11 +1225,16 @@ function arm() {
       }
       if (id !== monitor) return;
       if (bar.isDestroyed()) return disarm();
-      if (
-        (!ownPointer && moved(current)) ||
-        driver.typing() ||
-        bar.isFocused()
-      ) {
+      const mouse = !ownPointer && moved(current),
+        keys = driver.typing(),
+        focus = bar.isFocused();
+      if (mouse || keys || focus) {
+        journal.write("user_takeover", {
+          mouse,
+          keys,
+          focus,
+          during: "thinking",
+        });
         live?.interrupt();
         finish(tr("Paused. You took over."), "paused");
       }
@@ -1333,8 +1406,24 @@ async function runBatch(steps, localOnly, resolveStep) {
   if (executing === epoch || reviewing())
     throw Error("Paused · Another action is pending.");
   const token = (executing = epoch);
+  const started = performance.now();
+  journal.write("action_batch", { steps, localOnly, workflow: !!resolveStep });
   try {
-    return await execute(steps, localOnly, resolveStep);
+    const result = await execute(steps, localOnly, resolveStep);
+    journal.write("action_batch_end", {
+      ok: true,
+      result,
+      ms: Math.round(performance.now() - started),
+      unverified: guard.unverified || guard.unverifiedClick || undefined,
+    });
+    return result;
+  } catch (e) {
+    journal.write("action_batch_end", {
+      ok: false,
+      error: originals.get(e.message) || e.message,
+      ms: Math.round(performance.now() - started),
+    });
+    throw e;
   } finally {
     if (executing === token) executing = undefined;
   }
@@ -1363,8 +1452,13 @@ async function execute(steps, localOnly, resolveStep) {
     const current = await cursor();
     if (reviewed && !ownPointer) last = current;
     if (token !== epoch) throw Error("Cancelled");
-    if (tookMouse(last, current) || bar.isFocused() || driver.typing())
+    const mouse = tookMouse(last, current),
+      focus = bar.isFocused(),
+      keys = driver.typing();
+    if (mouse || focus || keys) {
+      noteTakeover({ mouse, keys, focus, during: "action" });
       throw Error("Paused · You took control");
+    }
     return current;
   };
   for (const [index, step] of steps.entries()) {
@@ -1380,6 +1474,7 @@ async function execute(steps, localOnly, resolveStep) {
     if (token !== epoch) throw Error("Cancelled");
     const pointerInput = a.includes("click") || a === "scroll";
     if (!["label", "line", "box", "open", "record"].includes(a)) await check();
+    journal.write("action_step", { index, step: s, localOnly });
     status(doing(s));
     // Approval may move the pointer. Preserve the original destination for
     // model clicks that omitted a position. Explicit built-in commands keep
@@ -1650,8 +1745,13 @@ function connect() {
       settled = delay(55);
     }
   }
+  journal.startLive({
+    provider: mode,
+    model: modelSettings(config, providerEnv)[mode],
+  });
   return (live = new Client(key, {
     prepare,
+    logEvent: (type, data) => journal.event(type, data),
     tr: trace,
     provider: mode,
     model: modelSettings(config, providerEnv)[mode],
@@ -1747,6 +1847,7 @@ ipcMain.on("resize", (event, width, height) => {
   position({ width, height });
 });
 ipcMain.on("stop", (event, reason) => {
+  journal.write("stop_button", { reason: reason ?? null });
   if (setup?.trial) return setup.failedTrial();
   if (event.sender === bar?.webContents && reason === "microphone")
     return stop("Voice stopped. Check your microphone and try again.");
@@ -1756,6 +1857,8 @@ ipcMain.on("quit", (event) => {
   if (event.sender === bar?.webContents) app.quit();
 });
 ipcMain.on("hide", () => {
+  // Escape pressed while the bar has focus.
+  journal.write("escape", { via: "bar" });
   stop();
   if (!bar.isDestroyed()) bar.hide();
 });
@@ -1996,6 +2099,7 @@ ipcMain.on("next", (event, act) => {
   );
 });
 async function run(input) {
+  journal.write("command", { text: input });
   acted = false;
   const command = numberCommand(input, numbers.active, config.language);
   if (command === undefined) numbers.clear();
@@ -2145,6 +2249,7 @@ else
     startedAtLogin = login.launchedAtLogin();
     locale = language(app.getPreferredSystemLanguages()[0] || app.getLocale());
     configPath = path.join(app.getPath("userData"), "preferences.json");
+    journal = openJournal();
     if (driver.gnome) {
       const file = path.join(app.getPath("userData"), "gnome-session");
       driver.portal.token = {

@@ -1,0 +1,11 @@
+{
+  "note": "USD per one million tokens, paid tier. Estimates only: your provider's billing console is authoritative. Copy this file to <userData>/pricing.json or point OPENSKY_PRICING_FILE at your own copy to override.",
+  "checked": "2026-12-15",
+  "source": "https://aistudio.google.com/docs/models/gemini-4-live#pricing (same figures as docs/costs.md)",
+  "models": {
+    "gemini-4-live": {
+      "input": { "TEXT": 0.75, "IMAGE": 1, "VIDEO": 1, "AUDIO": 3 },
+      "output": { "TEXT": 4.5, "AUDIO": 12 }
+    }
+  }
+}

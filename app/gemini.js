@@ -9,6 +9,9 @@ const { liveModels } = require("./providers");
 
 const jpeg = "data:image/jpeg;base64,";
 const frameInterval = 1000;
+const base64Bytes = (data) => Math.floor((data.length * 3) / 4);
+const since = (start) =>
+  start == null ? null : Math.round(performance.now() - start);
 
 // Before the socket opens, a transport error says nothing about the API key.
 // Match only known codes. The error text can contain a credential or URL.
@@ -122,6 +125,32 @@ class Gemini {
     );
     this.rate = this.wire.rate;
     this.seen = new Set();
+    this.turns = 0;
+    this.stats = {
+      framesSent: 0,
+      frameBytes: 0,
+      audioBytes: 0,
+      lastFrameAt: null,
+      connects: 0,
+    };
+  }
+  // Optional journal callback. Never pass frames, audio or keys to it.
+  note(type, data = {}) {
+    try {
+      this.logEvent?.(type, data);
+    } catch {
+      // Logging must never break control flow.
+    }
+  }
+  frameSent(data, kind) {
+    this.stats.framesSent++;
+    this.stats.frameBytes += base64Bytes(data);
+    this.stats.lastFrameAt = performance.now();
+    this.note("frame_sent", {
+      kind,
+      bytes: base64Bytes(data),
+      turn: this.turn?.id ?? null,
+    });
   }
   async voiceReady() {
     await this.connect();
@@ -131,6 +160,14 @@ class Gemini {
     return (this.connection ??= this.open());
   }
   open(retry = true) {
+    const started = performance.now();
+    this.stats.connects++;
+    this.note("live_connect", {
+      provider: this.provider,
+      model: this.model,
+      attempt: this.stats.connects,
+      resuming: !!this.handle,
+    });
     return new Promise((resolve, reject) => {
       const { url, headers } = this.wire;
       const ws = (this.ws = new this.Socket(url, {
@@ -216,13 +253,14 @@ class Gemini {
             "Gemini Live refused the connection (" + res.statusCode + ").",
         );
       });
-      ws.on("close", (code) =>
+      ws.on("close", (code) => {
+        if (current()) this.note("live_socket_closed", { code });
         fail(
           code === 1008 || code === 1007
             ? "Check your API key and access to " + this.model + "."
             : "Gemini Live disconnected. Start again to reconnect.",
-        ),
-      );
+        );
+      });
       ws.on("message", (data) => {
         if (!current()) return;
         let event;
@@ -231,6 +269,8 @@ class Gemini {
         } catch {
           return fail("Invalid Gemini Live message.");
         }
+        if (event.usage) this.note("model_usage", { raw: event.usage });
+        if (event.cost != null) this.note("provider_cost", { usd: event.cost });
         if (event.error)
           return fail(
             "Gemini Live request failed. Check model access and quota.",
@@ -240,9 +280,13 @@ class Gemini {
           clearTimeout(this.timeout);
           this.ready = true;
           this.finishConnect = null;
+          this.note("live_ready", { ms: since(started) });
           this.screen = new ScreenStream(
             this.frame,
-            (data) => this.send(this.wire.image(data)),
+            (data) => {
+              this.send(this.wire.image(data));
+              this.frameSent(data, "stream");
+            },
             (e) => fail(e.message),
           );
           if (this.streaming) this.startVideo();
@@ -275,6 +319,7 @@ class Gemini {
     if (this.ws.bufferedAmount > 1024 * 1024)
       return this.fail("Gemini Live upload stalled. Check your connection.");
     this.send(this.wire.audio(data.toString("base64")));
+    this.stats.audioBytes += data.length;
     // OpenRouter can deliver speech_stopped without a speech_started event.
     // Cancel a running batch locally while the provider detects the new turn.
     if (!this.direct && this.turn) {
@@ -282,13 +327,17 @@ class Gemini {
       if (this.loud >= 4) this.barge();
     }
   }
-  begin() {
+  begin(source = "voice") {
     this.turn?.controller.abort();
     const turn = (this.turn = {
+      id: ++this.turns,
+      source,
+      startedAt: performance.now(),
       rounds: 0,
       reply: "",
       controller: new AbortController(),
     });
+    this.note("turn_start", { turn: turn.id, source });
     this.loud = 0;
     this.arm();
     this.prepare?.();
@@ -317,7 +366,8 @@ class Gemini {
   }
   async ask(text) {
     if (this.closed) return;
-    const turn = this.begin();
+    const turn = this.begin("text");
+    this.note("user_text", { turn: turn.id, text });
     turn.preparing = true;
     await this.connect();
     if (this.turn !== turn) return;
@@ -325,6 +375,7 @@ class Gemini {
     if (this.turn !== turn) return;
     if (!this.screen.previous?.startsWith(jpeg))
       throw Error("Gemini Live needs a JPEG screen frame.");
+    if (data) this.frameSent(data, "with_request");
     this.expect(turn, text);
     const hint = this.observe && (await this.observe(this.screen.previous));
     if (this.turn !== turn) return;
@@ -372,7 +423,18 @@ class Gemini {
   }
   async receive(e) {
     if (e.resume) this.handle = e.resume.resumable ? e.resume.newHandle : null;
+    if (e.started) this.note("speech_start", { turn: this.turn?.id ?? null });
+    if (e.spoken && !e.transcript)
+      this.note("speech_end", { turn: this.turn?.id ?? null });
+    if (e.interrupted)
+      this.note("model_interrupted", { turn: this.turn?.id ?? null });
+    if (e.cancelled?.length)
+      this.note("tool_cancelled", {
+        turn: this.turn?.id ?? null,
+        ids: e.cancelled,
+      });
     if (e.renew) {
+      this.note("live_goaway");
       this.renew = true;
       return this.renewIfIdle();
     }
@@ -394,6 +456,11 @@ class Gemini {
     // Never let a frame, a greeting or a late response initiate desktop input.
     if (!turn || turn.preparing) return;
     if (e.transcript && this.streaming) {
+      if (turn.heard == null)
+        this.note("transcript_first", {
+          turn: turn.id,
+          ms: since(turn.startedAt),
+        });
       // Google streams input transcription in fragments; OpenRouter sends it whole.
       turn.heard = this.direct
         ? (turn.heard || "") + e.transcript
@@ -401,6 +468,13 @@ class Gemini {
       this.expect(turn, turn.heard);
     }
     if (e.delta) {
+      if (!turn.firstOutputAt) {
+        turn.firstOutputAt = performance.now();
+        this.note("model_first_output", {
+          turn: turn.id,
+          ms: since(turn.startedAt),
+        });
+      }
       turn.reply += e.delta;
       this.status(turn.reply);
       // Audio playback can outlast the transcript by more than a second.
@@ -422,9 +496,24 @@ class Gemini {
       turn.controller.abort();
       this.turn = null;
       clearTimeout(this.timer);
+      this.turnEnd(turn, "done");
       this.done(turn.reply.trim() || "Done");
       this.renewIfIdle();
     }
+  }
+  turnEnd(turn, outcome, extra = {}) {
+    if (!turn || turn.ended) return;
+    turn.ended = true;
+    this.note("turn_end", {
+      turn: turn.id,
+      source: turn.source,
+      outcome,
+      heard: turn.heard?.trim() || undefined,
+      reply: turn.reply.trim() || undefined,
+      rounds: turn.rounds,
+      ms: since(turn.startedAt),
+      ...extra,
+    });
   }
   renewIfIdle() {
     if (!this.renew || this.turn || this.speaking || this.closed) return;
@@ -453,6 +542,16 @@ class Gemini {
     });
     if (!this.screen.previous)
       throw Error("Waiting for a screen image. Retry your request.");
+    // Perceive-to-act: how old the newest frame the model had was when it
+    // asked for this action, and how long since the request or last result.
+    this.note("tool_call", {
+      turn: turn.id,
+      ids: [...ids],
+      steps: batches,
+      frameAgeMs: since(this.stats.lastFrameAt),
+      sinceTurnStartMs: since(turn.startedAt),
+      sinceLastResultMs: since(turn.resultsSentAt),
+    });
     if (single) {
       const first = batches[0][0];
       if (turn.builtin) {
@@ -471,6 +570,7 @@ class Gemini {
     if (repeat && turn.skipped) {
       this.turn = null;
       clearTimeout(this.timer);
+      this.turnEnd(turn, "repeat_paused");
       this.done("Paused a repeated action. Ask to continue.");
       this.renewIfIdle();
       return;
@@ -500,10 +600,18 @@ class Gemini {
               { action: "label", text: turn.target, ...point },
             ]);
         }
+        const actStart = performance.now();
         const output = skip
           ? "This action already ran. The duplicate was skipped. Stop and wait for a new request."
           : await this.act(input);
         if (this.turn !== turn) return;
+        this.note("tool_result", {
+          turn: turn.id,
+          id: calls[i].id,
+          skipped: skip,
+          output: output || "Executed",
+          ms: since(actStart),
+        });
         results.push({
           id: calls[i].id,
           name: "desktop",
@@ -518,6 +626,7 @@ class Gemini {
         this.turn = null;
         turn.controller.abort();
         clearTimeout(this.timer);
+        this.turnEnd(turn, "done");
         this.done(turn.target ? "Marked · " + turn.target : "Done");
         this.renewIfIdle();
         return;
@@ -532,12 +641,19 @@ class Gemini {
       this.deadline(turn);
       for (const message of this.wire.results(results, data))
         this.send(message);
+      if (data) this.frameSent(data, "with_result");
+      turn.resultsSentAt = performance.now();
+      this.note("tool_results_sent", {
+        turn: turn.id,
+        ids: results.map((r) => r.id),
+      });
     } catch (e) {
       if (this.turn === turn) throw e;
     }
   }
   barge() {
     if (!this.turn) return;
+    this.turnEnd(this.turn, "barge_in");
     this.turn.controller.abort();
     this.turn = null;
     clearTimeout(this.timer);
@@ -545,6 +661,7 @@ class Gemini {
     this.done("Listening…");
   }
   interrupt() {
+    this.turnEnd(this.turn, "interrupted");
     this.turn?.controller.abort();
     this.cancel();
     if (this.turn || this.speaking) {
@@ -569,6 +686,11 @@ class Gemini {
     this.finishConnect = null;
   }
   close() {
+    if (!this.closed) {
+      this.turnEnd(this.turn, "closed");
+      const { lastFrameAt, ...stats } = this.stats;
+      this.note("live_close", { ...stats, turns: this.turns });
+    }
     this.turn?.controller.abort();
     this.closed = true;
     this.turn = null;
@@ -577,6 +699,8 @@ class Gemini {
   }
   fail(message) {
     if (this.closed) return;
+    this.note("live_error", { message, turn: this.turn?.id ?? null });
+    this.turnEnd(this.turn, "error", { error: message });
     this.close();
     this.error(message);
   }

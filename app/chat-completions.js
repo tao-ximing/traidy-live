@@ -67,7 +67,11 @@ class ChatCompletions {
     this.rate = this.constructor.rate;
     this.speech = new Speech(
       () => {
+        // More speech before anything ran continues the same request, as it
+        // does in a live session. Stop and typed requests still start afresh.
+        const unacted = this.unacted;
         this.interrupt();
+        this.unacted = unacted;
         this.status("Listening…");
       },
       (audio, pending) => this.ask(null, audio, pending),
@@ -86,6 +90,7 @@ class ChatCompletions {
     const endpoint = this.constructor.endpoint ?? this.endpoint;
     const turn = pending?.controller ?? new AbortController();
     this.turn = turn;
+    if (!audio) this.unacted = "";
     // What the speech recognizer heard. The person sees these exact words on
     // the bar until the first action, so a mishearing shows before it acts.
     let heard = "";
@@ -96,8 +101,10 @@ class ChatCompletions {
         text = await this.speech.transcript(audio, turn.signal, pending);
         if (turn.signal.aborted) return;
         if (!text) return noTranscript(this);
-        this.partial?.(text);
         this.heard?.(text);
+        if (this.unacted) text = this.unacted + " " + text;
+        this.unacted = text;
+        this.partial?.(text);
         heard = "“" + text + "”";
         const workflow = this.workflow?.(text);
         if (workflow) {
@@ -113,6 +120,7 @@ class ChatCompletions {
           return;
         }
         if (step) {
+          this.unacted = "";
           const result = await this.act(validate([step]), true);
           if (turn.signal.aborted) return;
           this.shortcuts.completed(step);
@@ -240,6 +248,7 @@ class ChatCompletions {
           refused = rejection(e.message);
         }
         heard = "";
+        if (!refused) this.unacted = "";
         const result = refused ?? (await this.act(steps));
         if (turn.signal.aborted) return;
         messages.at(-1).content.splice(1);
@@ -257,6 +266,9 @@ class ChatCompletions {
           ? this.failure(e)
           : e.message,
       );
+    } finally {
+      // A finished request, answered or failed, is not continued by new words.
+      if (!turn.signal.aborted && this.turn === turn) this.unacted = "";
     }
   }
   // Services with another request format replace these two.
@@ -283,6 +295,7 @@ class ChatCompletions {
     );
   }
   interrupt() {
+    this.unacted = "";
     this.turn?.abort();
     this.speech.reset();
     this.cancel();

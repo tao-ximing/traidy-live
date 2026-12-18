@@ -15,6 +15,32 @@ function wave(data, rate = 24000) {
   h.writeUInt32LE(data.length, 40);
   return "data:audio/wav;base64," + Buffer.concat([h, data]).toString("base64");
 }
+// Speech detection follows live-interpreter's energy gate. A block is silent
+// below a fixed floor, or below three times the quietest block of the last
+// five seconds. The gaps between words keep that floor at the room's noise,
+// so a quiet voice still counts and a steady fan never does.
+const SILENCE_RMS = 131; // 0.004 of full scale
+const NOISE_MARGIN = 3;
+const FLOOR_BLOCKS = 250; // 5 s of 20 ms blocks
+function rms(data) {
+  let power = 0;
+  for (let i = 0; i < data.length; i += 2) power += data.readInt16LE(i) ** 2;
+  return Math.sqrt(power / (data.length / 2));
+}
+class EnergyGate {
+  constructor() {
+    // Start as if the room were silent. The microphone may open in the middle
+    // of a word, so the floor is only learned from a full window.
+    this.recent = new Array(FLOOR_BLOCKS).fill(0);
+  }
+  loud(data) {
+    const level = rms(data);
+    this.recent.push(level);
+    if (this.recent.length > FLOOR_BLOCKS) this.recent.shift();
+    const floor = Math.min(...this.recent);
+    return level >= Math.max(SILENCE_RMS, NOISE_MARGIN * floor);
+  }
+}
 function isLoud(data) {
   let power = 0;
   for (let i = 0; i < data.length; i += 2) power += data.readInt16LE(i) ** 2;
@@ -30,14 +56,24 @@ function noTranscript(client) {
 class Speech {
   constructor(start, submit, prepare, rate = 24000) {
     this.rate = rate;
+    // The floor belongs to the microphone, so it outlives each sentence.
+    this.gate = new EnergyGate();
     this.pauseBlocks = 18;
     this.prepare = prepare;
     this.start = start;
     this.submit = submit;
     this.reset();
   }
+  // Silent blocks after which the bar hides and an early local decode starts.
+  get early() {
+    return this.pauseBlocks - 7;
+  }
   useLocalTranscription(recognize, onPartial) {
-    this.pauseBlocks = 13;
+    // A sentence ends after 0.9 s of silence, as in live-interpreter. People
+    // pause between the parts of a long request, and a shorter wait cut a
+    // request in two and kept only its end.
+    this.pauseBlocks = 45;
+    this.preRoll = 50; // 1 s kept before the first loud block
     this.recognize = recognize;
     this.onPartial = onPartial;
   }
@@ -90,10 +126,10 @@ class Speech {
   push(bytes) {
     const data = Buffer.from(bytes);
     if (data.length !== this.rate / 25) return;
-    const loud = isLoud(data);
+    const loud = this.gate.loud(data);
     this.parts.push(data);
     if (!this.active) {
-      if (this.parts.length > 14) this.parts.shift();
+      if (this.parts.length > (this.preRoll ?? 14)) this.parts.shift();
       this.loud = loud ? this.loud + 1 : 0;
       if (this.loud >= 4) {
         const prefix = this.parts;
@@ -115,7 +151,7 @@ class Speech {
       this.quiet = loud ? 0 : this.quiet + 1;
       // Hide the bar while waiting for the end of speech. The screenshot itself
       // is still acquired at submission so a resumed sentence gets a fresh view.
-      if (this.quiet === this.pauseBlocks - 7) {
+      if (this.quiet === this.early) {
         this.prepare?.();
         // Only Whisper can start early. Keep every action, screenshot and
         // remote request behind the normal end-of-speech boundary.

@@ -390,3 +390,67 @@ test("steps outside the tool contract go back to the model instead of ending the
     told.some((t) => /Nothing in this call ran: Unsupported shortcut/.test(t)),
   );
 });
+
+// Speech in 20 ms blocks at 16 kHz, loud or silent.
+function speak(client, loudBlocks, quietBlocks) {
+  const loud = Buffer.alloc(640, 20);
+  const quiet = Buffer.alloc(640);
+  for (let i = 0; i < loudBlocks; i++) client.audio(loud);
+  for (let i = 0; i < quietBlocks; i++) client.audio(quiet);
+}
+// A recognizer that names each clip by how long it is, and a model that
+// waits until it is cancelled unless told to act.
+function voiceClient({ actOn = () => false } = {}) {
+  const asked = [],
+    acted = [],
+    words = { 60: "Open Notepad and type apple", 90: "then close it" };
+  const client = makeClient(async (url, { body, signal }) => {
+    if (url.endsWith("/health")) return Response.json({ status: "ok" });
+    if (url.endsWith("/inference")) {
+      const size = (await body.get("file").arrayBuffer()).byteLength;
+      const loud = Object.keys(words).find(
+        (n) => Math.abs(size - 44 - n * 640) < 80 * 640,
+      );
+      return Response.json({ text: words[loud] ?? "" });
+    }
+    const { messages } = JSON.parse(body);
+    const text = messages.at(-1).content[0].text;
+    asked.push(text);
+    if (actOn(text))
+      return toolResponse(
+        JSON.stringify({ steps: [{ action: "scroll", dy: 600 }] }),
+      );
+    await new Promise((resolve) => signal.addEventListener("abort", resolve));
+    throw new DOMException("aborted", "AbortError");
+  }, []);
+  client.act = async (steps) => {
+    acted.push(steps);
+    return "The screen changed.";
+  };
+  client.done = () => {};
+  return { client, asked, acted };
+}
+const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+test("words said before anything ran are kept when the speaker goes on", async () => {
+  const { client, asked, acted } = voiceClient();
+  speak(client, 60, 60); // first part, then a long pause
+  await settle();
+  speak(client, 90, 60); // the rest of the request
+  await settle();
+  assert.deepEqual(acted, []);
+  assert.equal(asked.at(-1), "Open Notepad and type apple then close it");
+  client.close();
+});
+
+test("after an action ran, the next words are a new request", async () => {
+  const { client, asked } = voiceClient({
+    actOn: (text) => text === "Open Notepad and type apple",
+  });
+  speak(client, 60, 60);
+  await settle();
+  speak(client, 90, 60);
+  await settle();
+  assert.equal(asked.at(-1), "then close it");
+  client.close();
+});

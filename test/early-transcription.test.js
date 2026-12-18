@@ -5,6 +5,17 @@ const { endpoint } = require("../app/local-services");
 const LocalVision = require("../app/local-vision");
 const { Vercel, CustomGateway } = require("../app/vercel");
 const { OpenRouter } = require("../app/openrouter");
+const { Speech } = require("../app/speech");
+
+// Counted in 20 ms blocks of silence: where a sentence ends, and where the
+// early local decode starts.
+const probe = new Speech(
+  () => {},
+  () => {},
+);
+probe.useLocalTranscription(async () => "");
+const PAUSE = probe.pauseBlocks,
+  EARLY = probe.early;
 
 function setup(Client, recognize, partial) {
   const actions = [],
@@ -59,7 +70,7 @@ for (const Client of [LocalVision, Vercel, CustomGateway]) {
       input(12, true);
       await tick();
       assert.deepEqual(previews, ["open docs"]);
-      input(12);
+      input(PAUSE - 1);
       await tick();
       assert.deepEqual(replies, []);
       input(1);
@@ -72,7 +83,7 @@ for (const Client of [LocalVision, Vercel, CustomGateway]) {
       ]);
 
       input(10, true);
-      input(13);
+      input(PAUSE);
       await tick();
       assert.deepEqual(previews, ["open docs", "", "Scroll down"]);
       assert.deepEqual(actions, [{ action: "scroll", dy: 600 }]);
@@ -87,9 +98,9 @@ for (const Client of [LocalVision, Vercel, CustomGateway]) {
         Client,
         () => "Scroll down.",
       );
-      input(5);
+      input(EARLY - 1);
       assert.equal(signals.length, 0);
-      input(7);
+      input(PAUSE - EARLY);
       await tick();
       assert.equal(signals.length, 1);
       assert.deepEqual(actions, []);
@@ -111,7 +122,7 @@ for (const Client of [LocalVision, Vercel, CustomGateway]) {
       );
       const { translate } = require("../app/i18n");
       client.tr = (key, values) => translate("zh-Hans", key, values);
-      input(13);
+      input(PAUSE);
       late.reject(new DOMException("deadline", "TimeoutError"));
       await tick();
       assert.equal(signals.length, 1);
@@ -128,11 +139,11 @@ for (const Client of [LocalVision, Vercel, CustomGateway]) {
       const { input, signals, actions, errors } = setup(Client, (n) =>
         n === 1 ? "Click." : "Scroll up.",
       );
-      input(12);
+      input(PAUSE - 1);
       await tick();
       input(5, true);
       assert(signals[0].aborted);
-      input(13);
+      input(PAUSE);
       await tick();
       assert.deepEqual(actions, [{ action: "scroll", dy: -600 }]);
       assert.equal(signals.length, 2);
@@ -143,7 +154,7 @@ for (const Client of [LocalVision, Vercel, CustomGateway]) {
   test(
     Client.name + " cancels a late transcript before and after the pause",
     async () => {
-      for (const quiet of [6, 13]) {
+      for (const quiet of [EARLY, PAUSE]) {
         const late = Promise.withResolvers();
         const { client, input, signals, actions, errors } = setup(
           Client,
@@ -168,7 +179,7 @@ test("a Simplified Whisper transcript stays local with Traditional Chinese selec
     () => "向下滚动。",
   );
   client.language = "zh-Hant";
-  input(13);
+  input(PAUSE);
   await tick();
   assert.deepEqual(errors, []);
   assert.deepEqual(actions, [{ action: "scroll", dy: 600 }]);
@@ -180,7 +191,7 @@ test("a Chinese Chrome transcript opens locally without a frame or gateway reque
     () => "打开 Chrome。",
   );
   client.language = "zh-Hant";
-  input(13);
+  input(PAUSE);
   await tick();
   assert.deepEqual(errors, []);
   assert.equal(signals.length, 1);
@@ -192,11 +203,11 @@ test("an early timeout is discarded if the speaker resumes", async () => {
     if (n === 1) throw new DOMException("deadline", "TimeoutError");
     return "Scroll down.";
   });
-  input(6);
+  input(EARLY);
   await tick();
   assert.deepEqual(errors, []);
   input(5, true);
-  input(13);
+  input(PAUSE);
   await tick();
   assert.equal(signals.length, 2);
   assert.deepEqual(errors, []);
@@ -208,7 +219,7 @@ test("a failed early request retries only the completed clip", async () => {
     if (n === 1) throw Error("transient");
     return "Scroll down.";
   });
-  input(12);
+  input(PAUSE - 1);
   await tick();
   assert.equal(signals.length, 1);
   input(1);
@@ -223,14 +234,14 @@ test("long speech and repeated pauses bound the amount of early local work", asy
     const { input, signals, actions } = setup(LocalVision, () => "Scroll up.");
     if (long) input(150, true);
     for (let pause = 0; pause < 4; pause++) {
-      input(8);
+      input(EARLY + 2);
       input(4, true);
     }
     await tick();
     assert.equal(signals.length, long ? 0 : 2);
     assert(signals.every((s) => s.aborted));
     assert.deepEqual(actions, []);
-    input(13);
+    input(PAUSE);
     await tick();
     assert.equal(signals.length, long ? 1 : 3);
     assert.deepEqual(actions, [{ action: "scroll", dy: -600 }]);

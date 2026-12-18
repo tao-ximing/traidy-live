@@ -406,6 +406,11 @@ const korean = {
   "Signed in": "로그인됨",
   "On {computer}": "{computer}에서 실행",
   "Key from {variable}": "{variable}의 키 사용",
+  "Choose an existing key or paste a new one.":
+    "기존 키를 선택하거나 새 키를 붙여 넣으세요.",
+  "Only ever sent to {service}.": "{service}에만 전송됩니다.",
+  "Only ever sent to Google. On its free plan, Google may use what you send to improve its products.":
+    "Google로만 전송됩니다. 무료 요금제에서는 Google이 전송된 내용을 제품 개선에 사용할 수 있습니다.",
   "Key saved on {computer}": "{computer}에 키 저장됨",
   "Your AI": "사용할 AI",
   Voice: "음성",
@@ -1141,6 +1146,10 @@ const simplifiedChinese = {
   "Signed in": "已登录",
   "On {computer}": "在{computer}上运行",
   "Key from {variable}": "使用 {variable} 中的密钥",
+  "Choose an existing key or paste a new one.": "选择已有密钥或粘贴新密钥。",
+  "Only ever sent to {service}.": "仅发送给 {service}。",
+  "Only ever sent to Google. On its free plan, Google may use what you send to improve its products.":
+    "只会发送给 Google。使用免费版时，Google 可能会用你发送的内容改进其产品。",
   "Key saved on {computer}": "密钥已保存在{computer}上",
   "Your AI": "你的 AI",
   Voice: "语音",
@@ -1921,6 +1930,10 @@ const traditionalChinese = {
   "Signed in": "已登入",
   "On {computer}": "在{computer}上執行",
   "Key from {variable}": "使用 {variable} 中的金鑰",
+  "Choose an existing key or paste a new one.": "選擇現有金鑰或貼上新金鑰。",
+  "Only ever sent to {service}.": "僅傳送給 {service}。",
+  "Only ever sent to Google. On its free plan, Google may use what you send to improve its products.":
+    "只會傳送給 Google。使用免費版時，Google 可能會用你傳送的內容改進其產品。",
   "Key saved on {computer}": "金鑰已儲存在{computer}上",
   "Your AI": "你的 AI",
   Voice: "語音",

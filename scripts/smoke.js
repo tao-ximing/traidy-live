@@ -100,6 +100,13 @@ require("../app/codex").Server = class {
   }
   close() {}
 };
+// Simulate a newly available environment key later, after fresh setup.
+const providers = require("../app/providers");
+const takeEnvironment = providers.takeProviderEnvironment;
+let providerEnv;
+providers.takeProviderEnvironment = (env) =>
+  (providerEnv = takeEnvironment(env));
+
 // Keys are checked here without contacting any service.
 const keys = { refuse: "", seen: [] };
 Object.assign(require("../app/connections"), {
@@ -385,6 +392,7 @@ app
 
     // Switching opens setup at that step. The connection that worked stays
     // until the new one does.
+    providerEnv.GEMINI_API_KEY = "synthetic-google-key";
     await open("switch");
     await run(row("API key") + ".click()");
     const setupWindow = () =>
@@ -401,17 +409,40 @@ app
       null,
       "Opened for one thing, so there's nothing to go back to",
     );
-    await setup(
-      `{const f=view.querySelector(".field");f.value="AIza"+"x".repeat(35);f.oninput();$("next").click()}`,
+    // A saved key is offered before typing anything; switching to an
+    // environment key never copies that key into the field or renderer.
+    assert.equal(
+      await setup('view.querySelector(".tag").textContent'),
+      "OpenRouter",
     );
+    assert.equal(await setup('view.querySelector(".field").value'), "");
+    assert.equal(await setup('$("next").disabled'), false);
+    await setup(
+      '[...view.querySelectorAll(".chips button")].find(b => b.textContent === "Google").click()',
+    );
+    assert.equal(
+      await setup('view.querySelector(".tag").textContent'),
+      "Google",
+    );
+    assert.equal(await setup('view.querySelector(".field").value'), "");
+    assert(await setup('view.textContent.includes("GEMINI_API_KEY")'));
+    assert(
+      !(await setup('JSON.stringify(prefs).includes("synthetic-google-key")')),
+    );
+    await setup('$("next").click()');
     await until(() => !setupWindow(), "setup to close after connecting");
+    assert.deepEqual(keys.seen.at(-1), [
+      "gemini",
+      "gemini-4-live",
+      "synthetic-google-key",
+    ]);
     await check('prefs.provider === "gemini"');
     const google = await prefs();
     assert.equal(google.model, "gemini-4-live");
     assert.equal(google.hears, "ai");
     assert.equal(google.autoListen, false);
-    assert(!JSON.stringify(google).includes("AIza"));
-    assert(!JSON.stringify(saved()).includes("AIza"));
+    assert(!JSON.stringify(google).includes("synthetic-google-key"));
+    assert(!JSON.stringify(saved()).includes("synthetic-google-key"));
     // Moving to a service without a key is refused, and keeps the old one.
     await assert.rejects(
       run(

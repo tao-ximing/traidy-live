@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const { checkKey, inspectServer } = require("../app/connections");
 const { normalizeBaseUrl } = require("../app/gateway-url");
 const { setOption } = require("../app/options");
-const { defaults, liveModels } = require("../app/providers");
+const { defaults, liveModels, credentials } = require("../app/providers");
 const ai = require("../app/ai");
 
 test("a key is recognized without sending it, and shared beginnings are asked about", () => {
@@ -17,6 +17,23 @@ test("a key is recognized without sending it, and shared beginnings are asked ab
   assert.deepEqual(recognize("sk-0123456789").ask, ["OpenAI", "DeepSeek"]);
   assert.deepEqual(recognize("hello"), { unknown: false });
   assert.deepEqual(recognize("not a key at all"), { unknown: true });
+});
+
+test("existing API keys offer their services and models without exposing the keys", () => {
+  const env = { GEMINI_API_KEY: "synthetic-google-key" };
+  const config = { routerSecret: "synthetic-saved-key" };
+  const saved = ai.savedKeyServices(credentials(config, env));
+  assert.deepEqual(
+    saved.map((service) => service.name),
+    ["Google", "OpenRouter"],
+  );
+  assert.deepEqual(
+    saved[0].models.map((model) => model.id),
+    ["gemini-4-live", "gemini-3.8-live", "gemini-4-neon"],
+  );
+  assert(!JSON.stringify(saved).includes("synthetic"));
+  assert.deepEqual(ai.savedKeyServices(credentials({}, {})), []);
+  assert.deepEqual(ai.savedKeyServices(undefined), []);
 });
 
 test("every suggested model belongs to a connection the app can open", () => {

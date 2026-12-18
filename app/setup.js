@@ -549,6 +549,11 @@ const screens = {
     update(await sky.invoke("onDevice", "check"));
   },
   key() {
+    const existing = savedKeyServices(prefs.credentials);
+    const preferred =
+      existing.find((s) =>
+        s.models.some((m) => m.connection === prefs.provider),
+      ) || existing[0];
     let service,
       choice,
       mine = token;
@@ -587,12 +592,37 @@ const screens = {
       },
       { disabled: true },
     );
-    function pick(found) {
+    function pick(found, useSaved = false) {
       service = found;
       tag.replaceChildren(h("i.st.ok"), service.name);
-      privacy();
-      choice = service.models[0];
+      choice =
+        (useSaved &&
+          service.models.find(
+            (m) => m.connection === prefs.provider && m.id === prefs.model,
+          )) ||
+        service.models[0];
+      const showSource = () =>
+        privacy(useSaved ? prefs.credentials[choice.connection] : null);
+      showSource();
       below.replaceChildren(
+        ...(useSaved && existing.length > 1
+          ? [
+              h(
+                ".chips",
+                null,
+                ...existing.map((s) =>
+                  h(
+                    "button",
+                    {
+                      "aria-pressed": String(s === service),
+                      onclick: () => pick(s, true),
+                    },
+                    s.name,
+                  ),
+                ),
+              ),
+            ]
+          : []),
         choices(
           tr("Model"),
           service.models.map((m, i) => ({
@@ -606,12 +636,33 @@ const screens = {
             choice = service.models.find(
               (m) => m.connection + " " + m.id === value,
             );
+            showSource();
           },
         ),
       );
+      next.textContent = tr("Continue");
       next.disabled = false;
     }
-    function privacy() {
+    function privacy(saved) {
+      if (saved) {
+        const source = saved.env
+          ? tr("Key from {variable}", { variable: saved.env })
+          : tr("Key saved on {computer}", { computer: here() });
+        note.replaceChildren(
+          safe(
+            source +
+              ". " +
+              (service.name === "Google"
+                ? tr(
+                    "Only ever sent to Google. On its free plan, Google may use what you send to improve its products.",
+                  )
+                : tr("Only ever sent to {service}.", {
+                    service: service.name,
+                  })),
+          ),
+        );
+        return;
+      }
       note.replaceChildren(
         safe(
           service?.name === "Google"
@@ -640,6 +691,7 @@ const screens = {
       next.disabled = true;
       next.textContent = tr("Continue");
       privacy();
+      if (!value && preferred) return pick(preferred, true);
       const known = recognize(value);
       if (known.service)
         return pick(services.find((s) => s.name === known.service));
@@ -691,9 +743,11 @@ const screens = {
     };
     show(
       copy(
-        tr("Paste your API key"),
+        tr(existing.length ? "API key" : "Paste your API key"),
         tr(
-          "Opensky works out who it’s from and suggests a model. You’ll find more in Settings.",
+          existing.length
+            ? "Choose an existing key or paste a new one."
+            : "Opensky works out who it’s from and suggests a model. You’ll find more in Settings.",
         ),
         true,
       ),

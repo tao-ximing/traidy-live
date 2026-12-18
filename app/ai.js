@@ -168,6 +168,18 @@ function recognize(value) {
     return { ask: ["OpenAI", "DeepSeek"] };
   return { unknown: key.length > 8 };
 }
+// Settings exposes only whether a key exists, never the key itself.
+function savedKeyServices(credentials = {}) {
+  return services
+    .map((service) => ({
+      ...service,
+      models: service.models.filter(({ connection }) => {
+        const key = credentials[connection];
+        return key?.env || key?.saved;
+      }),
+    }))
+    .filter((service) => service.models.length);
+}
 const serviceFor = (connection) =>
   services.find((s) => s.models.some((m) => m.connection === connection));
 const own = {
@@ -201,6 +213,7 @@ if (typeof module !== "undefined")
     browsable,
     chatModels,
     recognize,
+    savedKeyServices,
     serviceFor,
     serviceName,
     modelName,

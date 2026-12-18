@@ -314,6 +314,8 @@ function waitMs({ seconds }) {
 // What the model hears when a step falls outside the tool contract. Nothing
 // ran, so it may send a corrected call for the same request.
 function rejection(reason) {
+  if (reason === "Unsupported shortcut")
+    return "Nothing in this call ran: Unsupported shortcut. Function keys such as F4 are not available, so do not send it again. Shortcuts may combine primary, ctrl, alt, shift or meta with a letter, digit, punctuation, enter, tab, escape, backspace, delete, space, home, end, page up or down, or an arrow. To close a tab, document or window try primary+w, otherwise click its close button. Look at the new screen first.";
   return (
     "Nothing in this call ran: " +
     reason +

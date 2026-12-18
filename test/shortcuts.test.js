@@ -4,6 +4,7 @@ const {
   local,
   LocalCommands,
   normalizeShortcut,
+  rejection,
   validate,
 } = require("../app/commands");
 const { chord } = require("../app/linux");
@@ -146,6 +147,22 @@ test("model shortcuts are checked before any step in the batch runs", () => {
     validate([{ action: "press", text }]);
     chord(text);
   }
+});
+test("an unsupported shortcut tells the model which keys work and another way to close", () => {
+  let reason;
+  try {
+    validate([{ action: "press", text: "alt+f4" }]);
+  } catch (e) {
+    reason = e.message;
+  }
+  const text = rejection(reason);
+  assert.match(text, /Nothing in this call ran/);
+  assert.match(text, /function keys/i);
+  assert.match(text, /primary\+w/);
+  assert.match(text, /close button/i);
+  assert.match(text, /do not send it again/i);
+  // Other refusals keep the general advice.
+  assert.doesNotMatch(rejection("Unsupported action"), /function keys/i);
 });
 test("normalizeShortcut maps common aliases onto keys every driver supports", () => {
   for (const [value, expected] of [

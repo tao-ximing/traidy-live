@@ -1,0 +1,5 @@
+# OCR service (ocr_server.py). Python 3.12. paddlepaddle 3.3.1 crashes on CPU in oneDNN; 3.2.0 works.
+paddleocr==3.8.0
+paddlepaddle==3.2.0
+pillow
+numpy

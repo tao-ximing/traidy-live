@@ -1,0 +1,96 @@
+diff --git a/src/skydive_agent/actions/bash_tool.py b/src/skydive_agent/actions/bash_tool.py
+index 854ab7a..fd5e1b7 100644
+--- a/src/skydive_agent/actions/bash_tool.py
++++ b/src/skydive_agent/actions/bash_tool.py
+@@ -18,7 +18,6 @@ from pathlib import Path
+ _DANGEROUS_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+     (re.compile(r"\brm\s+-[^\s]*r[^\s]*\s+(?:/\s*$|/\*|\~/?\s*$|~/?\*|\$HOME\b)", re.IGNORECASE), "destructive recursive delete on root/home"),
+     (re.compile(r"\b(?:mkfs|diskutil\s+erase|dd\s+if=.*of=/dev/)", re.IGNORECASE), "disk formatting / raw device overwrite"),
+-    (re.compile(r"\b(?:shutdown|reboot|halt|poweroff)\b", re.IGNORECASE), "system power command"),
+     (re.compile(r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:"), "fork bomb"),
+ )
+ 
+@@ -307,10 +306,33 @@ def clean_command(command: str) -> str | None:
+     return normalize_bash_command(cmd).strip() or None
+ 
+ 
++# Switching the computer off, where it is carried out. The words alone are often only text: "requires a pc reboot".
++_POWER = "system power command"
++_POWER_WORD = r"(?:shutdown|reboot|halt|poweroff)(?:\.exe)?(?![\w.-])"
++_POWER_CALL = re.compile(
++    r"\bshutdown(?:\.exe)?(?:[\"']?\s*,\s*[\"']|[\"']?\s+)[/-]\w|\bshutdown(?:\.exe)?/[a-z]\b"
++    r"|\b(?:stop|restart)-computer\b|\bExitWindowsEx\b|\bInitiate(?:System)?Shutdown|\bWin32Shutdown\b"
++    r"|\b(?:wmic\b[^\n;&|]*|Win32_OperatingSystem\b[\s\S]*)\b(?:reboot|shutdown)\b"
++    rf"|\b(?:system|popen|run|call|check_\w+)\s*\(\s*\[?\s*[\"'](?:sudo\s+)?{_POWER_WORD}",
++    re.IGNORECASE,
++)
++_POWER_LINE = re.compile(rf"(?:^|[;&|({{\n]\s*)(?:(?:sudo|systemctl|call)\s+)*(?:\S*[\\/])?{_POWER_WORD}", re.IGNORECASE)
++_SHELL_TEXT = re.compile(r"\b(?:powershell|pwsh|cmd|bash|sh)(?:\.exe)?\s(?:[^\n\"']*\s)?[-/](?:l?c|command)\s+([\"'])(.*)\1", re.IGNORECASE | re.DOTALL)
++_QUOTED = re.compile(r"\"[^\"]*\"|'[^']*'")
++
++
++def _switches_off(command: str) -> bool:
++    line = split_script(command)[0]
++    inner = _SHELL_TEXT.search(line)
++    return bool(_POWER_CALL.search(command)) or any(_POWER_LINE.search(_QUOTED.sub("''", text)) for text in (line, inner.group(2) if inner else ""))
++
++
+ def check_bash_safety(command: str, *, platform: str | None = None) -> str | None:
+     for pat, reason in _DANGEROUS_PATTERNS:
+         if pat.search(command):
+             return reason
++    if _switches_off(command):
++        return _POWER
+     if _is_windows(platform):
+         if _FORCED_END.search(command):
+             return _FORCE
+diff --git a/src/skydive_agent/agent/prompts.py b/src/skydive_agent/agent/prompts.py
+index 2088dc4..b92e771 100644
+--- a/src/skydive_agent/agent/prompts.py
++++ b/src/skydive_agent/agent/prompts.py
+@@ -28,7 +28,7 @@ _COMMANDS_FIRST_CHECK = (
+     "   - **Commands first**: whenever a command can do or find out the next step, use `command`; plan clicks only for what only the screen can do. "
+     "What a picture shows is read from the screenshot: open the picture on the screen and look, commands cannot see. "
+     "A document that is open in Word, Excel or PowerPoint is changed where it is open, never by closing the program or writing the file behind it: "
+-    "`win32com.client.GetActiveObject('Word.Application')` (`Excel.Application`, `PowerPoint.Application`) in Python, then `Save()`. Several may be open: take the one whose `FullName` is meant, not simply the active one. "
++    "`win32com.client.GetActiveObject('Word.Application')` (`Excel.Application`, `PowerPoint.Application`) in Python, then `Save()`. Several may be open: take the one whose `FullName` is meant, not simply the active one. If the user says that one is open, also an empty one, the result goes into that one, not into a new file. "
+     "When the user wants something back as it was: `originals\\<time>\\` in the folder your commands start in holds the files as they were before each task.\n"
+ )
+ _FAST_ANCHOR = "   - For questions, summaries, or replies needing no GUI clicks"
+diff --git a/tests/test_commands_first.py b/tests/test_commands_first.py
+index 5ec356e..7e2195a 100644
+--- a/tests/test_commands_first.py
++++ b/tests/test_commands_first.py
+@@ -4,7 +4,7 @@ import sys
+ 
+ import pytest
+ 
+-from skydive_agent.actions.bash_tool import normalize_bash_command, run_safe_bash, split_script
++from skydive_agent.actions.bash_tool import check_bash_safety, normalize_bash_command, run_safe_bash, split_script
+ from skydive_agent.agent.prompts import build_system_prompt
+ 
+ 
+@@ -67,3 +67,23 @@ def test_a_program_that_a_command_starts_is_not_waited_for_and_stays_open(tmp_pa
+ def test_all_that_a_command_prints_arrives(tmp_path):
+     result = asyncio.run(run_safe_bash("python - <<'EOF'\nimport sys\nprint('x' * 300000)\nprint('last')\nprint('wrong', file=sys.stderr)\nEOF", cwd=tmp_path))
+     assert result.stdout.rstrip().endswith("last") and len(result.stdout) > 20000 and "wrong" in result.stderr
++
++
++@pytest.mark.parametrize("command", [
++    "shutdown /s /t 0", "shutdown.exe -r", "shutdown/s", "sudo shutdown now", "sudo reboot", "reboot", "echo x && reboot", "systemctl poweroff", "/sbin/halt", "bash -c 'reboot'",
++    'cmd /c "shutdown /r"', "powershell -c \"Restart-Computer -Force\"", "powershell -c Stop-Computer", "wmic os where primary=true reboot",
++    "python -c \"import os; os.system('shutdown /s')\"", "python - <<'EOF'\nimport subprocess\nsubprocess.run(['shutdown', '/r'])\nEOF", "python - <<'EOF'\nimport os\nos.system('reboot')\nEOF",
++    "python -c \"import ctypes; ctypes.windll.user32.ExitWindowsEx(2, 0)\"",
++])
++def test_the_computer_is_not_switched_off_by_command(command):
++    assert check_bash_safety(command, platform="win32") == "system power command"
++
++
++@pytest.mark.parametrize("command", [
++    "python - <<'EOF'\nrows = [(354360, 'extensions failing to load requires a pc reboot to working again', 6)]\nprint(rows)\nEOF",
++    "python -c \"print('Shutdown-related issues, a reboot helps; halt on error')\"", "python - <<'EOF'\ntext = '''First steps\nReboot the router\nShutdown takes long'''\nEOF",
++    "findstr /i reboot notes.txt", "python - <<'EOF'\nfrom concurrent.futures import ThreadPoolExecutor\npool = ThreadPoolExecutor()\npool.shutdown()\nEOF", "type shutdown.log",
++])
++def test_words_about_switching_off_are_only_words(command):
++    """An issue title with "requires a pc reboot" was refused twice: the model then wrote "restart" into the user's table."""
++    assert check_bash_safety(command, platform="win32") is None

@@ -1,0 +1,106 @@
+diff --git a/src/skydive_agent/agent/reflector.py b/src/skydive_agent/agent/reflector.py
+index dd4d68d..1f5a0e1 100644
+--- a/src/skydive_agent/agent/reflector.py
++++ b/src/skydive_agent/agent/reflector.py
+@@ -188,6 +188,7 @@ class PostActionReflector:
+             f"{seen}"
+             "Use the command result above to decide whether the goal is now complete, give the next `command` or `recall_history ...`, "
+             "or provide the next concrete action plan (including `say \"...\"` if the user needs the result shown on screen). "
++            "With task_completed=true nothing more is done or said after this answer: put the result for the user into next_action_plan as `say` with the words themselves. "
+             "Return strict JSON with exact keys: task_completed, should_continue, next_action_plan, command."
+         )
+         return await self._run_reflect_turn(
+diff --git a/src/skydive_agent/agent/runtime.py b/src/skydive_agent/agent/runtime.py
+index fcd3b58..b7fc767 100644
+--- a/src/skydive_agent/agent/runtime.py
++++ b/src/skydive_agent/agent/runtime.py
+@@ -108,6 +108,7 @@ class SkyDiveRuntime:
+         self._said = Said()
+         self._starting = asyncio.Lock()
+         self._closing = False  # the running task is over and only tells its result: it takes no more words
++        self._told = False  # has the user heard anything since they last spoke or a command last ran?
+         self._stopped_goal: str | None = None  # what "go on" means
+         self._asked: dict[str, Any] = {}  # which step and picture the running model call is about
+         if hasattr(self.llm, "on_call"):
+@@ -360,6 +361,14 @@ class SkyDiveRuntime:
+         """Windows on another screen. Their titles go to a model on this computer only."""
+         return elsewhere() if self._may_name_windows() else ""
+ 
++    def _last_words(self, plan: str) -> str:
++        """The answer in the last check. Without `say` its text is told only if the user has not heard the result."""
++        lines = [parse_action_line(line) for line in plan.strip().splitlines()]
++        said = next((c for c in lines if c is not None and c.verb == "say"), None)
++        if said is not None:
++            return str(said.args.get("text") or "")
++        return "" if self._told or any(lines) else plan.strip()
++
+     async def _tell_result(self, step: int, text: str, goal: str, frame: ScreenFrame | None) -> None:
+         """The last word of a task: the model's answer and which files are not as they were."""
+         text = text if re.search(r"\w", text) else ""  # `say "..."`, copied from its instructions
+@@ -389,6 +398,8 @@ class SkyDiveRuntime:
+ 
+     async def _emit(self, kind: str, **data: Any) -> None:
+         self.journal.write(kind, **data)
++        if kind in ("input.accepted", "input.added", "bash.result", "assistant.reply"):
++            self._told = kind == "assistant.reply"
+         ev = EngineEvent(kind, data)  # type: ignore[arg-type]
+         for q in list(self._subscribers):
+             if q.full():
+@@ -1976,14 +1987,11 @@ class SkyDiveRuntime:
+                     # If the slow model returned `task_completed=true` WITH a user-facing `say "..."` in
+                     # `next_action_plan` (e.g. right after `run_bash` or `recall_history`), deliver that
+                     # bubble directly to the user so the answer is never silently dropped!
+-                    plan_txt = (decision.next_action_plan or "").strip()
+-                    say_cmd = parse_action_line(plan_txt.splitlines()[0]) if plan_txt else None
+-                    answer = str(say_cmd.args.get("text") or "") if say_cmd is not None and say_cmd.verb == "say" else ""
+-                    await self._tell_result(step, answer, goal, post_frame or initial_frame)
++                    await self._tell_result(step, self._last_words(decision.next_action_plan or ""), goal, post_frame or initial_frame)
+                     final_status = "completed"
+                     break
+                 if not decision.should_continue:
+-                    await self._tell_result(step, "", goal, post_frame or initial_frame)
++                    await self._tell_result(step, self._last_words(decision.next_action_plan or ""), goal, post_frame or initial_frame)
+                     final_status = "paused"
+                     break
+                 active_plan = decision.next_action_plan
+diff --git a/tests/test_command_field.py b/tests/test_command_field.py
+index 1dd1764..9ce92dc 100644
+--- a/tests/test_command_field.py
++++ b/tests/test_command_field.py
+@@ -120,5 +120,36 @@ def test_dots_from_the_instructions_are_no_answer(tmp_path):
+     assert "..." not in str(result.get("answer", "")) and "..." not in told(tmp_path)
+ 
+ 
++@pytest.mark.parametrize(("plan", "heard"), [
++    ("There are 86 folders in C:\\Windows, tell the user", "86 folders"), ("The count is done.\nsay \"86 folders\"", "86 folders"), ('say "86 folders"', "86 folders")])
++def test_a_task_does_not_end_without_a_word_about_its_result(tmp_path, plan, heard):
++    """The check wrote the number into its plan without `say`: the user asked by voice and got no answer."""
++    run(tmp_path, answer("count", "echo 86"), answer(plan, done=True))
++    assert heard in told(tmp_path) and "The count is done" not in told(tmp_path)
++
++
++def test_what_was_said_before_a_command_is_not_its_result(tmp_path, monkeypatch):
++    """ "Good, only five times then" was said first, and the count itself never."""
++    from skydive_agent.agent.runtime import SkyDiveRuntime
++    real = SkyDiveRuntime._run_command
++
++    async def after_words(self, command, step):
++        await self._emit("assistant.reply", step=step, text="Good, five times")
++        return await real(self, command, step)
++    monkeypatch.setattr(SkyDiveRuntime, "_run_command", after_words)
++    run(tmp_path, answer("count", "echo 86"), answer("All five counts gave 86, to be told with say", done=True))
++    assert "gave 86" in told(tmp_path)
++
++
++def test_a_task_that_waits_for_the_user_says_what_for(tmp_path):
++    run(tmp_path, answer("look", "echo x"), answer('say "Which of the two files do you mean?"', go_on=False))
++    assert "Which of the two" in told(tmp_path)
++
++
++def test_what_the_user_can_see_needs_no_words(tmp_path):
++    run(tmp_path, answer("open it", "echo x"), DONE)
++    assert told(tmp_path) == ""
++
++
+ def told(folder) -> str:
+     return " ".join(line for f in folder.rglob("journal.jsonl") for line in f.read_text(encoding="utf-8").splitlines() if '"assistant.reply"' in line)

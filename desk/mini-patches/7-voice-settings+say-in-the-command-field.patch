@@ -1,0 +1,91 @@
+diff --git a/config.toml b/config.toml
+index 230db36..acb90e8 100644
+--- a/config.toml
++++ b/config.toml
+@@ -55,7 +55,7 @@ api_key_env = "SKYDIVE_ASR_TOKEN"
+ language = ""
+ 
+ [agent]
+-max_steps_per_task = 36
++max_steps_per_task = 400
+ fast_burst_max_steps = 12
+ reflect_mode = "always"  # "always" (verify EVERY real user task with slow model) | "smart"
+ coord_space = "pixel"
+@@ -64,7 +64,8 @@ post_action_settle_ms = 180
+ post_action_fresh_timeout_ms = 400
+ auto_capture_screen = true
+ # Continuous visual screen-change trigger (audio + vision dual-driven)
+-proactive_screen_watch = true
++# Off: it acts because the user spoke, not because something moved on the screen
++proactive_screen_watch = false
+ watch_min_interval_s = 0.6
+ watch_min_change_ratio = 0.03
+ watch_post_action_cooldown_s = 0.8
+@@ -74,7 +75,8 @@ think_frame_interval_ms = 220
+ watch_max_edge = 1280
+ jpeg_quality = 60
+ # Streaming partial-speech speculative early action (start safe prep before user finishes speaking)
+-early_action_on_partial = true
++# Off: half a sentence does not open anything; the sentence is over after a pause
++early_action_on_partial = false
+ early_action_min_chars = 3
+ early_action_max_per_utterance = 5
+ # Slow-model memory interval recall & controlled bash tool
+diff --git a/src/skydive_agent/types.py b/src/skydive_agent/types.py
+index ae3ff3a..ac673fe 100644
+--- a/src/skydive_agent/types.py
++++ b/src/skydive_agent/types.py
+@@ -2,12 +2,16 @@
+ from __future__ import annotations
+ 
+ import base64
++import json
++import re
+ import time
+ from dataclasses import dataclass, field
+ from datetime import datetime
+ from typing import Any, Literal
+ 
+-from pydantic import BaseModel, Field
++from pydantic import BaseModel, Field, model_validator
++
++_SAID = re.compile(r"""\s*say\s+(?P<q>["'])(?P<text>.+?)(?P=q)\s*(?:\n\s*done\b.*)?$""", re.DOTALL)
+ 
+ 
+ def format_ts(ts: float | None = None) -> str:
+@@ -87,6 +91,15 @@ class ReflectionDecision(BaseModel):
+         description="One shell command to run now, without any other word; empty for none. None: an answer in the old form, with the command in next_action_plan.",
+     )
+ 
++    @model_validator(mode="after")
++    def _words_are_no_command(self) -> ReflectionDecision:
++        """`say "..."` in the field for the command is meant for the user: it goes where such words belong."""
++        said = _SAID.match(self.command or "")
++        if said is not None:
++            self.next_action_plan = f"say {json.dumps(said['text'].replace(chr(92) + 'n', chr(10)).replace(chr(92) + chr(34), chr(34)), ensure_ascii=False)}"
++            self.command = ""
++        return self
++
+ 
+ @dataclass(frozen=True)
+ class EngineEvent:
+diff --git a/tests/test_command_field.py b/tests/test_command_field.py
+index 1f53e10..ec89dcc 100644
+--- a/tests/test_command_field.py
++++ b/tests/test_command_field.py
+@@ -63,3 +63,15 @@ def test_pages_are_not_opened_by_command(command):
+ ])
+ def test_working_with_pages_by_command_is_allowed(command):
+     assert check_bash_safety(command, platform="win32") is None
++
++
++@pytest.mark.parametrize("said", ['say "All 5\nare in"', "say 'All 5\nare in'\ndone \"counted\""])
++def test_words_for_the_user_in_the_command_field_are_told_and_not_run(tmp_path, said):
++    result, ran, asked = run(tmp_path, answer("", said, done=True))
++    assert not ran and len(asked) == 1 and result["status"] == "completed"
++    assert '"All 5\\nare in"' in next(tmp_path.rglob("journal.jsonl")).read_text(encoding="utf-8")
++
++
++def test_a_program_whose_name_begins_like_a_word_for_the_user_is_still_run(tmp_path):
++    _, ran, _ = run(tmp_path, answer("", "sayhello.exe --quiet"), answer(done=True))
++    assert ran == ["sayhello.exe --quiet"]

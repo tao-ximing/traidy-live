@@ -1,0 +1,135 @@
+diff --git a/src/skydive_agent/actions/bash_tool.py b/src/skydive_agent/actions/bash_tool.py
+index 107a398..d2d3a28 100644
+--- a/src/skydive_agent/actions/bash_tool.py
++++ b/src/skydive_agent/actions/bash_tool.py
+@@ -167,7 +167,7 @@ def normalize_bash_command(command: str, *, platform: str | None = None) -> str:
+ 
+ # `python - <<'EOF'` is how every model writes a script of several lines, but cmd.exe has no such form.
+ _SCRIPT = re.compile(
+-    r"^(?P<before>[^\n]*?\b(?:python|py)(?:3|w)?(?:\.exe)?\"?)(?P<dash>\s+-)?(?P<args>[^\n<]*?)\s*<<-?\s*(?P<q>['\"]?)(?P<end>\w+)(?P=q)[ \t]*\n"
++    r"^(?P<before>[^\n]*?\b(?:python|py)(?:3|w)?(?:\.exe)?\"?)(?P<dash>\s+-)?(?P<args>[^\n<]*?)\s*<<-?\s*['\"]?(?P<end>\w+)['\"]?[ \t]*\n"
+     r"(?P<script>.*?)(?:\n(?P=end)[ \t]*(?:\n|$|(?=&))(?P<after>.*))?$",
+     re.DOTALL | re.IGNORECASE,
+ )
+diff --git a/src/skydive_agent/agent/prompts.py b/src/skydive_agent/agent/prompts.py
+index c2fa56d..2bd785d 100644
+--- a/src/skydive_agent/agent/prompts.py
++++ b/src/skydive_agent/agent/prompts.py
+@@ -26,8 +26,10 @@ _COMMANDS_FIRST_FAST = (
+ )
+ _COMMANDS_FIRST_CHECK = (
+     "   - **Commands first**: whenever a command can do or find out the next step, use `command`; plan clicks only for what only the screen can do. "
++    "What a picture shows is read from the screenshot: open the picture on the screen and look, commands cannot see. "
+     "A document that is open in Word, Excel or PowerPoint is changed where it is open, never by closing the program or writing the file behind it: "
+-    "`win32com.client.GetActiveObject('Word.Application')` (`Excel.Application`, `PowerPoint.Application`) in Python, then `Save()`.\n"
++    "`win32com.client.GetActiveObject('Word.Application')` (`Excel.Application`, `PowerPoint.Application`) in Python, then `Save()`. "
++    "When the user wants something back as it was: `originals\\<time>\\` in the folder your commands start in holds the files as they were before each task.\n"
+ )
+ _FAST_ANCHOR = "   - For questions, summaries, or replies needing no GUI clicks"
+ _CHECK_ANCHOR = "   - **Memory Range Recall & Bash Tools (Slow Model Only)**"
+diff --git a/src/skydive_agent/agent/runtime.py b/src/skydive_agent/agent/runtime.py
+index 6e25778..bdb6a16 100644
+--- a/src/skydive_agent/agent/runtime.py
++++ b/src/skydive_agent/agent/runtime.py
+@@ -322,6 +322,8 @@ class SkyDiveRuntime:
+         changes = await asyncio.to_thread(keep.after)
+         if changes:
+             self.journal.write("files.changed", step=step, note=changes, originals=keep.changed)
++            # its window may still show the old contents: it may be opened anew
++            self._opened = {n: c for n, c in self._opened.items() if n in opens or n not in changes.lower()}
+         if opens and not result.blocked and result.exit_code == 0:
+             up = await asyncio.to_thread(wait_for, opens)
+             rows = [f"{n}: on the screen now, window \"{up[n]}\"" if n in up else f"{n}: no window has come; a dialog of the program may be in the way" for n in sorted(opens)]
+diff --git a/src/skydive_agent/context/originals.py b/src/skydive_agent/context/originals.py
+index df29f2f..dc9ad8d 100644
+--- a/src/skydive_agent/context/originals.py
++++ b/src/skydive_agent/context/originals.py
+@@ -325,8 +325,8 @@ class Originals:
+         changed = {p: c for p, c in self._first.items() if _is_file(p) and self._differs(p, c)}
+         gone = [p for p in self._first if not _is_file(p)]
+         new = sorted(p for p in self._made if _is_file(p))
+-        words = ("改了：", "删了：", "新建：", "；", "。原件在 ") if _CHINESE.search(goal) else ("Changed: ", "Deleted: ", "New: ", "; ", ". Originals: ")
++        words = ("改了：", "删了：", "新建：", "；", "。原件已留。") if _CHINESE.search(goal) else ("Changed: ", "Deleted: ", "New: ", "; ", ". The originals are kept.")
+         parts = [word + _list(names) for word, names in zip(words, (
+             [self._describe(p, c) for p, c in changed.items()], [p.name for p in gone], [p.name for p in new])) if names]
+-        places = sorted({str(self._first[p].parent) for p in [*changed, *gone]})
+-        return words[3].join(parts) + (words[4] + _list(places[:1]) if places else "")
++        kept = any(_is_file(self._first[p]) for p in [*changed, *gone])
++        return words[3].join(parts) + (words[4] if kept else "")
+diff --git a/src/skydive_agent/types.py b/src/skydive_agent/types.py
+index ac673fe..5fe2a1d 100644
+--- a/src/skydive_agent/types.py
++++ b/src/skydive_agent/types.py
+@@ -11,6 +11,7 @@ from typing import Any, Literal
+ 
+ from pydantic import BaseModel, Field, model_validator
+ 
++_SHOWS = re.compile(r"""\s*open_(?:url|app)\s+["'][^"'\n]+["']\s*$""")
+ _SAID = re.compile(r"""\s*say\s+(?P<q>["'])(?P<text>.+?)(?P=q)\s*(?:\n\s*done\b.*)?$""", re.DOTALL)
+ 
+ 
+@@ -98,6 +99,9 @@ class ReflectionDecision(BaseModel):
+         if said is not None:
+             self.next_action_plan = f"say {json.dumps(said['text'].replace(chr(92) + 'n', chr(10)).replace(chr(92) + chr(34), chr(34)), ensure_ascii=False)}"
+             self.command = ""
++        elif _SHOWS.match(self.command or ""):  # the fast model does these, not the shell
++            self.next_action_plan = f"{self.next_action_plan}\n{(self.command or '').strip()}".strip()
++            self.command, self.should_continue, self.task_completed = "", True, False
+         return self
+ 
+ 
+diff --git a/tests/test_command_field.py b/tests/test_command_field.py
+index ec89dcc..7c86d81 100644
+--- a/tests/test_command_field.py
++++ b/tests/test_command_field.py
+@@ -75,3 +75,11 @@ def test_words_for_the_user_in_the_command_field_are_told_and_not_run(tmp_path,
+ def test_a_program_whose_name_begins_like_a_word_for_the_user_is_still_run(tmp_path):
+     _, ran, _ = run(tmp_path, answer("", "sayhello.exe --quiet"), answer(done=True))
+     assert ran == ["sayhello.exe --quiet"]
++
++
++def test_opening_a_page_in_the_command_field_is_left_to_the_screen(tmp_path):
++    from skydive_agent.types import ReflectionDecision
++    d = ReflectionDecision(**answer("Show it.", 'open_url "https://example.com/a b"', done=True))
++    assert not d.command and d.next_action_plan == 'Show it.\nopen_url "https://example.com/a b"' and d.should_continue and not d.task_completed
++    _, ran, _ = run(tmp_path, answer("Show it.", 'open_url "https://example.com"'), answer(done=True))
++    assert not ran
+diff --git a/tests/test_commands_first.py b/tests/test_commands_first.py
+index 0e2f91a..315b9ca 100644
+--- a/tests/test_commands_first.py
++++ b/tests/test_commands_first.py
+@@ -10,6 +10,7 @@ from skydive_agent.agent.prompts import build_system_prompt
+ def test_only_windows_is_told_to_prefer_commands():
+     windows = build_system_prompt("windows", host_platform="win32")
+     assert windows.count("Commands first") == 2 and "<<'EOF'" in windows and "GetActiveObject" in windows
++    assert "commands cannot see" in windows
+     assert "Commands first" not in build_system_prompt("macos", host_platform="darwin")
+     assert "Commands first" not in build_system_prompt("android", host_platform="win32")
+ 
+@@ -19,6 +20,7 @@ def test_only_windows_is_told_to_prefer_commands():
+     ('cd /d "C:\\x" && python <<EOF\nprint(1)\nEOF', 'cd /d "C:\\x" && python -', "print(1)\n"),
+     ("python - a.txt <<\"PY\"\r\nprint(1)\r\nPY\r\n&& dir", "python - a.txt && dir", "print(1)\n"),
+     ("python - <<'EOF'\nprint(1)", "python -", "print(1)\n"),
++    ("python - <<'EOF\"\nprint(1)\nEOF", "python -", "print(1)\n"),
+     ('python -c "print(1)"', 'python -c "print(1)"', None),
+     ("echo a << b", "echo a << b", None),
+ ])
+diff --git a/tests/test_show_once.py b/tests/test_show_once.py
+index f3839f4..84773af 100644
+--- a/tests/test_show_once.py
++++ b/tests/test_show_once.py
+@@ -50,6 +50,14 @@ def test_a_file_that_is_on_the_screen_is_not_opened_again(tmp_path, opened):
+     assert len(ran) == 1 and "on the screen now" in asked[1] and "already open on the screen" in asked[2]
+ 
+ 
++def test_a_file_that_was_changed_meanwhile_may_be_opened_again(tmp_path, opened, monkeypatch):
++    ran, up = opened
++    up.add("a.docx")
++    monkeypatch.setattr("skydive_agent.context.originals.Originals.after", lambda self: "changed: A.docx" if "edit" in ran[-1] else "")
++    run(tmp_path, OPEN[0], answer("change it", "edit a.docx"), OPEN[1], OPEN[3])
++    assert len(ran) == 3
++
++
+ def test_a_file_whose_window_does_not_come_is_tried_once_more_and_then_only_told(tmp_path, opened):
+     ran, _ = opened
+     _, _, asked = run(tmp_path, *OPEN)

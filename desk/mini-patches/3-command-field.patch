@@ -1,0 +1,399 @@
+diff --git a/src/skydive_agent/actions/bash_tool.py b/src/skydive_agent/actions/bash_tool.py
+index f0f10e7..819b3ac 100644
+--- a/src/skydive_agent/actions/bash_tool.py
++++ b/src/skydive_agent/actions/bash_tool.py
+@@ -78,8 +78,33 @@ _FORCED_END = re.compile(
+     re.IGNORECASE,
+ )
+ 
++# Pages are shown by `open_url`, which every client carries out and checks. A command starts another browser window each time.
++_BROWSER = "a browser is not opened by command"
++_BROWSERS = r"(?:msedge|chrome|firefox|brave)(?:\.exe)?\b"
++_PAGE = rf"(?:{_BROWSERS}|https?://|file://|[^\n&|<>]*\.html?\b)"
++_OPENS_PAGE = re.compile(
++    _WIN_START + rf"(?:start|start-process|saps|explorer(?:\.exe)?|invoke-item|ii)\s+(?:-filepath\s+)?(?:\"[^\"]*\"\s+)?(?:/\w+\s+)*[\"']?{_PAGE}"
++    + "|" + _WIN_START + rf"&?\s*[\"']?(?:[a-z]:[^\"'\n&|]*[\\/])?{_BROWSERS}"
++    r"|\bwebbrowser\.\w+\s*\(|\bstartfile\s*\([^\n]*(?:https?://|file://|\.html?\b)"
++    rf"|\b(?:Popen|subprocess\.\w+|os\.system)\s*\([^\n]*\b{_BROWSERS}",
++    re.IGNORECASE,
++)
++_POWERSHELL_TEXT = re.compile(r"\b(?:powershell|pwsh)(?:\.exe)?\b.*?\s-c(?:ommand)?\s+[\"']?(.*)", re.IGNORECASE | re.DOTALL)
++
++
++def _opens_browser(command: str) -> bool:
++    if "--headless" in command.lower():  # prints or converts a page, shows nothing
++        return False
++    inner = _POWERSHELL_TEXT.search(command)
++    return any(_OPENS_PAGE.search(text) for text in (command, inner.group(1) if inner else ""))
++
++
++MISPLACED = "a command inside next_action_plan is not run"
++
+ # What to do instead of a refused command. The others need the user's word.
+ _INSTEAD = {
++    MISPLACED: "Nothing was run. Put the command alone in `command`, without `run_bash` and without any explanation.",
++    _BROWSER: 'Nothing was run. To show a page, leave `command` empty and write `open_url "https://..."` or `open_url "file:///C:/..."` in next_action_plan.',
+     _FORCE: (
+         "Nothing was run. A file that is open in Word, Excel or PowerPoint can be changed where it is open, from Python: "
+         "win32com.client.GetActiveObject('PowerPoint.Application'), then Save(). To close a program, save first and use its own Quit()."
+@@ -203,7 +228,12 @@ def parse_bash_directive(plan: str) -> str | None:
+     m = re.match(r"^(?:run_bash|bash)\s+(.+)$", text, re.IGNORECASE | re.DOTALL)
+     if not m:
+         return None
+-    cmd = m.group(1).strip()
++    return clean_command(m.group(1))
++
++
++def clean_command(command: str) -> str | None:
++    """What the model means to run, without the name of the tool and without quotes around the whole of it."""
++    cmd = re.sub(r"^run_bash\s+", "", command.strip(), flags=re.IGNORECASE).strip()
+     # Unwrap matching outer quotes only if the entire single-line command was wrapped in quotes
+     if "\n" not in cmd and len(cmd) >= 2 and ((cmd[0] == '"' and cmd[-1] == '"') or (cmd[0] == "'" and cmd[-1] == "'")):
+         inner = cmd[1:-1]
+@@ -219,6 +249,8 @@ def check_bash_safety(command: str, *, platform: str | None = None) -> str | Non
+     if _is_windows(platform):
+         if _FORCED_END.search(command):
+             return _FORCE
++        if _opens_browser(command):
++            return _BROWSER
+         for view in (command, _QUOTE_CHARS_RE.sub(";", command)):
+             for pat, reason in _WINDOWS_DANGEROUS_PATTERNS:
+                 if pat.search(view):
+@@ -226,6 +258,10 @@ def check_bash_safety(command: str, *, platform: str | None = None) -> str | Non
+     return None
+ 
+ 
++def refused(command: str, reason: str) -> BashExecResult:
++    return BashExecResult(command=command, exit_code=-1, stdout="", stderr=reason, elapsed_ms=0.0, blocked=True, block_reason=reason)
++
++
+ async def run_safe_bash(
+     command: str,
+     *,
+@@ -237,15 +273,7 @@ async def run_safe_bash(
+     command = normalize_bash_command(command)
+     reason = check_bash_safety(command)
+     if reason is not None:
+-        return BashExecResult(
+-            command=command,
+-            exit_code=-1,
+-            stdout="",
+-            stderr=reason,
+-            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+-            blocked=True,
+-            block_reason=reason,
+-        )
++        return refused(command, reason)
+ 
+     proc = await asyncio.create_subprocess_shell(
+         command,
+diff --git a/src/skydive_agent/agent/prompts.py b/src/skydive_agent/agent/prompts.py
+index db8c987..57261eb 100644
+--- a/src/skydive_agent/agent/prompts.py
++++ b/src/skydive_agent/agent/prompts.py
+@@ -134,12 +134,13 @@ You operate in TWO strictly separated modes indicated by the final user message
+      {
+        "task_completed": boolean,
+        "should_continue": boolean,
+-       "next_action_plan": string
++       "next_action_plan": string,
++       "command": string
+      }
+    - If the entire goal is genuinely complete AND the user has already seen the result (on screen or via `say`): `task_completed=true`, `should_continue=false`, `next_action_plan=""`. For ongoing monitoring/watching requests where the user has been acknowledged via `say`, also return `task_completed=true`, `should_continue=false` immediately (do NOT loop on `wait`, because continuous screen & audio monitoring will automatically re-trigger on every new change). If you gathered the final answer via `run_bash` or `recall_history` and have NOT yet presented it to the user, ALWAYS deliver it via `say "..."` (either set `task_completed=false`, `should_continue=true`, `next_action_plan='say "..." and done'`, or put `say "..."` cleanly in `next_action_plan`).
+-   - **Memory Range Recall & Bash Tools (Slow Model Only)**: You can inspect archived session memory (`history.txt`, `events.jsonl`, `frames/`) or run a local shell command before deciding the next GUI step by setting `task_completed=false`, `should_continue=true`, and putting ONE tool directive in `next_action_plan`:
+-     * `recall_history HH:MM:SS HH:MM:SS` | `recall_history last 5m` | `recall_history turns 1-6` | `recall_history seq 2-8` (optionally followed by `"keyword"`): immediately returns BOTH the recorded operations/events AND evenly sampled historical screenshots from that interval.
+-     * `run_bash <shell command>`: executes a safe shell command (working directory = current session archive containing `history.txt`, `events.jsonl`, `frames/`) and immediately returns `exit_code`, `stdout`, and `stderr` to you (useful for searching logs, inspecting files/clipboard/processes, or completing CLI/file tasks faster than GUI clicks).__RUN_BASH_SHELL_HINT__
++   - **Memory Range Recall & Bash Tools (Slow Model Only)**: You can inspect archived session memory (`history.txt`, `events.jsonl`, `frames/`) or run a local shell command before deciding the next GUI step by setting `task_completed=false`, `should_continue=true`, and using ONE of these:
++     * in `next_action_plan`: `recall_history HH:MM:SS HH:MM:SS` | `recall_history last 5m` | `recall_history turns 1-6` | `recall_history seq 2-8` (optionally followed by `"keyword"`): immediately returns BOTH the recorded operations/events AND evenly sampled historical screenshots from that interval.
++     * in `command`, the `run_bash` tool: exactly what is to be typed into the shell, nothing before or after it (`""` when there is no command; what it is for goes in `next_action_plan`). It executes a safe shell command (working directory = current session archive containing `history.txt`, `events.jsonl`, `frames/`) and immediately returns `exit_code`, `stdout`, and `stderr` to you (useful for searching logs, inspecting files/clipboard/processes, or completing CLI/file tasks faster than GUI clicks).__RUN_BASH_SHELL_HINT__
+    - If more steps, visual refinement, or a user-facing `say` reply are needed: `task_completed=false`, `should_continue=true`, and write a clear, concrete **ordered milestone plan** in `next_action_plan` (step 1 with exact pixel coordinates `X, Y` in `0..W, 0..H` for the immediate next UI element + subsequent milestones so the fast executor stays on track). If the fast executor is looping or stuck on a minor side effect, abandon the failing approach and switch to a cleaner strategy toward the main goal.
+    - If truly blocked or waiting on user input: `task_completed=false`, `should_continue=false`, and note the blocker briefly in `next_action_plan`.
+ """
+diff --git a/src/skydive_agent/agent/reflector.py b/src/skydive_agent/agent/reflector.py
+index 17bd2f3..1367d9d 100644
+--- a/src/skydive_agent/agent/reflector.py
++++ b/src/skydive_agent/agent/reflector.py
+@@ -103,13 +103,13 @@ class PostActionReflector:
+         if session_index:
+             bounds_note = (
+                 f"\n{session_index}\n"
+-                "(Tools available via next_action_plan: `recall_history HH:MM:SS HH:MM:SS` | `recall_history last 5m` | "
+-                "`recall_history turns A-B` | `recall_history seq A-B` | `run_bash <cmd>`.)"
++                "(Tools: a shell command in `command`; in next_action_plan `recall_history HH:MM:SS HH:MM:SS` | `recall_history last 5m` | "
++                "`recall_history turns A-B` | `recall_history seq A-B`.)"
+             )
+         elif history_bounds is not None:
+             bounds_note = (
+                 f"\nArchived history time range: {history_bounds[0]} .. {history_bounds[1]} "
+-                "(Tools: `recall_history HH:MM:SS HH:MM:SS`, `recall_history last 5m`, `recall_history turns A-B`, `run_bash <cmd>`.)"
++                "(Tools: a shell command in `command`; in next_action_plan `recall_history HH:MM:SS HH:MM:SS`, `recall_history last 5m`, `recall_history turns A-B`.)"
+             )
+         else:
+             bounds_note = ""
+@@ -124,9 +124,9 @@ class PostActionReflector:
+             f"{bounds_note}"
+             f"{loop_block}"
+             "Critically verify from the screenshot whether the ENTIRE goal (including visual quality and completeness) is truly achieved. "
+-            "If you need earlier interactions/screenshots or local shell info, invoke `recall_history ...` or `run_bash ...` in next_action_plan. "
++            "If you need earlier interactions/screenshots, write `recall_history ...` in next_action_plan; what a shell command can do or find out goes in `command`. "
+             "Otherwise write a clear ordered milestone plan in next_action_plan (with exact pixel coordinates for the immediate next step). "
+-            "Return strict JSON with exact keys: task_completed, should_continue, next_action_plan."
++            "Return strict JSON with exact keys: task_completed, should_continue, next_action_plan, command."
+         )
+         return await self._run_reflect_turn(
+             prompt=reflect_prompt,
+@@ -154,8 +154,8 @@ class PostActionReflector:
+             f"[RECALLED HISTORY FROM {history_path}]\n"
+             f"{recalled.format_text()}\n"
+             "Use the recalled operations and attached historical screenshots above to decide the actual task status, "
+-            "run another `recall_history ...` / `run_bash ...` if needed, or emit a concrete next_action_plan. "
+-            "Keep reasoning concise and emit strict JSON immediately with exact keys: task_completed, should_continue, next_action_plan."
++            "run another `recall_history ...` or a `command` if needed, or emit a concrete next_action_plan. "
++            "Keep reasoning concise and emit strict JSON immediately with exact keys: task_completed, should_continue, next_action_plan, command."
+         )
+         primary = recalled.frames[0] if recalled.frames else None
+         extras = recalled.frames[1:] if len(recalled.frames) > 1 else None
+@@ -183,9 +183,9 @@ class PostActionReflector:
+             f"Goal: {goal}\n"
+             f"[BASH TOOL RESULT]\n"
+             f"{bash_result.format_text()}\n"
+-            "Use the command result above to decide whether the goal is now complete, invoke another `run_bash ...` / `recall_history ...`, "
++            "Use the command result above to decide whether the goal is now complete, give the next `command` or `recall_history ...`, "
+             "or provide the next concrete action plan (including `say \"...\"` if the user needs the result shown on screen). "
+-            "Return strict JSON with exact keys: task_completed, should_continue, next_action_plan."
++            "Return strict JSON with exact keys: task_completed, should_continue, next_action_plan, command."
+         )
+         return await self._run_reflect_turn(
+             prompt=bash_prompt,
+diff --git a/src/skydive_agent/agent/runtime.py b/src/skydive_agent/agent/runtime.py
+index 79b5137..6caf922 100644
+--- a/src/skydive_agent/agent/runtime.py
++++ b/src/skydive_agent/agent/runtime.py
+@@ -17,7 +17,7 @@ from typing import Any, Awaitable, Callable
+ 
+ from PIL import Image, ImageDraw
+ 
+-from ..actions.bash_tool import BashExecResult, parse_bash_directive, run_safe_bash
++from ..actions.bash_tool import MISPLACED, BashExecResult, clean_command, parse_bash_directive, refused, run_safe_bash
+ from ..actions.executor import (
+     ActionExecutor,
+     DryRunExecutor,
+@@ -271,6 +271,20 @@ class SkyDiveRuntime:
+     def on_event(self, cb: EventCallback) -> None:
+         self._callbacks.append(cb)
+ 
++    def _wanted_command(self, decision: ReflectionDecision, last: str | None) -> tuple[str | None, bool]:
++        """The command that a check asks for, and whether it stands in the wrong field, where an explanation may follow it.
++
++        A command beside `task_completed` is run too, unless it only repeats the last one."""
++        if not self.cfg.agent.allow_slow_bash:
++            return None, False
++        in_plan = parse_bash_directive(decision.next_action_plan) if decision.should_continue else None
++        if decision.command is None:
++            return in_plan, False
++        command = clean_command(decision.command)
++        if command and decision.task_completed and command == last:
++            return None, False
++        return command or in_plan, not command and in_plan is not None
++
+     async def _run_command(self, command: str, step: int) -> BashExecResult:
+         """Run one command of the model between keeping the files it can reach and finding out what it changed."""
+         keep, start = self.originals, time.perf_counter()
+@@ -1706,15 +1720,15 @@ class SkyDiveRuntime:
+                     # AND controlled local bash execution (`run_bash ...`), strictly Append-Only for 100% KV hit.
+                     tool_rounds = 0
+                     max_tool_rounds = max(1, int(self.cfg.agent.slow_max_tool_rounds))
+-                    while decision.should_continue and tool_rounds < max_tool_rounds:
+-                        recall_req = parse_recall_directive(decision.next_action_plan)
+-                        bash_cmd = (
+-                            parse_bash_directive(decision.next_action_plan)
+-                            if (recall_req is None and self.cfg.agent.allow_slow_bash)
+-                            else None
+-                        )
++                    last_command: str | None = None
++                    while tool_rounds < max_tool_rounds:
++                        bash_cmd, misplaced = self._wanted_command(decision, last_command)
++                        if not decision.should_continue and bash_cmd is None:
++                            break
++                        recall_req = parse_recall_directive(decision.next_action_plan) if bash_cmd is None else None
+                         if recall_req is None and bash_cmd is None:
+                             break
++                        last_command = bash_cmd
+                         tool_rounds += 1
+                         self._about_to_ask(step, None)
+                         if recall_req is not None:
+@@ -1748,7 +1762,7 @@ class SkyDiveRuntime:
+                         else:
+                             assert bash_cmd is not None
+                             await self._emit("bash.started", step=step, command=bash_cmd)
+-                            bash_res = await self._run_command(bash_cmd, step)
++                            bash_res = refused(bash_cmd, MISPLACED) if misplaced else await self._run_command(bash_cmd, step)
+                             self.history.log_bash(
+                                 bash_res.command,
+                                 exit_code=bash_res.exit_code,
+diff --git a/src/skydive_agent/llm/client.py b/src/skydive_agent/llm/client.py
+index d327421..ef6f9a7 100644
+--- a/src/skydive_agent/llm/client.py
++++ b/src/skydive_agent/llm/client.py
+@@ -46,8 +46,9 @@ _CHECK_SCHEMA = {
+         "task_completed": {"type": "boolean"},
+         "should_continue": {"type": "boolean"},
+         "next_action_plan": {"type": "string"},
++        "command": {"type": "string"},
+     },
+-    "required": ["task_completed", "should_continue", "next_action_plan"],
++    "required": ["task_completed", "should_continue", "next_action_plan", "command"],
+     "additionalProperties": False,
+ }
+ 
+@@ -403,7 +404,7 @@ class UnifiedDualModeLLM:
+                     "content": (
+                         f"[Completed reasoning excerpt]\n{reasoning[-2000:]}\n\n"
+                         "Output ONLY the final valid JSON object with exact keys: "
+-                        "task_completed, should_continue, next_action_plan."
++                        "task_completed, should_continue, next_action_plan, command."
+                     ),
+                 }
+             ]
+diff --git a/src/skydive_agent/types.py b/src/skydive_agent/types.py
+index 8ed8a87..d98bbe1 100644
+--- a/src/skydive_agent/types.py
++++ b/src/skydive_agent/types.py
+@@ -74,7 +74,7 @@ class ActionResult:
+ 
+ 
+ class ReflectionDecision(BaseModel):
+-    """Strict 3-key JSON output produced by the post-action low-thinking reflection call."""
++    """Strict JSON output produced by the post-action low-thinking reflection call."""
+ 
+     task_completed: bool = Field(description="True if the user's goal is completely done.")
+     should_continue: bool = Field(description="True if another fast-action step is needed.")
+@@ -82,6 +82,10 @@ class ReflectionDecision(BaseModel):
+         default="",
+         description="Concrete next-step plan (including any user-facing `say` reply) when should_continue is true; empty when complete.",
+     )
++    command: str | None = Field(
++        default=None,
++        description="One shell command to run now, without any other word; empty for none. None: an answer in the old form, with the command in next_action_plan.",
++    )
+ 
+ 
+ @dataclass(frozen=True)
+diff --git a/tests/test_command_field.py b/tests/test_command_field.py
+new file mode 100644
+index 0000000..fc67678
+--- /dev/null
++++ b/tests/test_command_field.py
+@@ -0,0 +1,94 @@
++"""A check names its command in a field of its own, so an explanation can never be run with it; pages are not opened by command."""
++import asyncio
++import json
++
++import httpx
++import pytest
++
++from skydive_agent.actions.bash_tool import check_bash_safety
++from skydive_agent.agent.reflector import parse_reflection_json
++from skydive_agent.agent.runtime import SkyDiveRuntime
++from skydive_agent.config import AppConfig
++from skydive_agent.llm.client import _CHECK_SCHEMA, UnifiedDualModeLLM
++
++
++def run(tmp_path, *answers):
++    """The checks answer in this order. Returns the commands that ran and what each check was asked."""
++    cfg, asked, ran = AppConfig(), [], []
++    cfg.context.runs_dir, cfg.agent.reflect_mode, cfg.llm.dialect = str(tmp_path), "always", "qwen4"
++
++    def engine(request):
++        body = json.loads(request.content)
++        if body["stream"]:
++            return httpx.Response(200, text='data: {"choices": [{"delta": {"content": "escalate \\"look\\"\\n"}}]}\n\ndata: [DONE]\n\n')
++        asked.append(str(body["messages"][-1]["content"]))
++        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(answers[min(len(asked), len(answers)) - 1])}}]})
++
++    async def go():
++        async with httpx.AsyncClient(transport=httpx.MockTransport(engine)) as http:
++            rt = SkyDiveRuntime(cfg, llm=UnifiedDualModeLLM(cfg.llm, http_client=http))
++            rt.on_event(lambda e: ran.append(e.data["command"]) if e.type == "bash.result" and not e.data["blocked"] else None)
++            result = await rt.submit_text("count them", wait=True)
++            await rt.aclose()
++            return result
++    return asyncio.run(go()), ran, asked
++
++
++def answer(plan="", command="", done=False, go_on=None):
++    return dict(task_completed=done, should_continue=not done if go_on is None else go_on, next_action_plan=plan, command=command)
++
++
++DONE = answer(done=True)
++
++
++def test_only_the_command_runs_and_the_explanation_stays_out(tmp_path):
++    result, ran, asked = run(tmp_path, answer("List the files, then the executor should `wait 2000`.", "echo one"), DONE)
++    assert ran == ["echo one"] and "one" in asked[1] and result["status"] == "completed"
++
++
++def test_a_command_that_still_names_the_tool_runs_without_it(tmp_path):
++    assert run(tmp_path, answer("", "run_bash echo one"), DONE)[1] == ["echo one"]
++
++
++def test_a_command_in_the_explanation_is_not_run_but_asked_for_again(tmp_path):
++    _, ran, asked = run(tmp_path, answer("run_bash echo one and then look at it"), answer("", "echo one"), DONE)
++    assert ran == ["echo one"] and "`command`" in asked[1] and "nothing was run" in asked[1].lower()
++
++
++def test_a_command_counts_as_going_on_whatever_the_other_fields_say(tmp_path):
++    assert run(tmp_path, answer("", "echo one", done=False, go_on=False), DONE)[1] == ["echo one"]
++    assert run(tmp_path, answer("", "echo one", done=True), DONE)[1] == ["echo one"]
++
++
++def test_repeating_the_last_command_beside_completed_ends_the_task(tmp_path):
++    result, ran, _ = run(tmp_path, answer("", "echo one"), answer("", "echo one", done=True))
++    assert ran == ["echo one"] and result["status"] == "completed"
++
++
++def test_an_answer_without_the_field_keeps_the_old_way(tmp_path):
++    old = {k: v for k, v in answer("run_bash echo one").items() if k != "command"}
++    assert run(tmp_path, old, DONE)[1] == ["echo one"]
++    assert parse_reflection_json(json.dumps(old)).command is None
++
++
++def test_the_schema_asks_for_the_command_last():
++    assert list(_CHECK_SCHEMA["properties"]) == _CHECK_SCHEMA["required"] == ["task_completed", "should_continue", "next_action_plan", "command"]
++
++
++@pytest.mark.parametrize("command", [
++    'start msedge --new-window "file:///C:/x/index.html"', 'start "" "C:\\x\\index.html"', "start https://example.com", "explorer C:\\x\\index.html",
++    '"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe" https://example.com', 'powershell -Command "Start-Process chrome \'https://example.com\'"',
++    'powershell -c "start msedge"', "python -c \"import webbrowser; webbrowser.open('x')\"", "python -c \"import os; os.startfile(r'C:\\x\\a.html')\"",
++    "python -c \"import subprocess; subprocess.Popen(['msedge', 'x'])\"", 'cd /d C:\\x && start index.html',
++])
++def test_pages_are_not_opened_by_command(command):
++    assert "browser" in (check_bash_safety(command, platform="win32") or "")
++
++
++@pytest.mark.parametrize("command", [
++    'tasklist | findstr /i "excel chrome msedge"', "dir *.html", "python build.py --out index.html", 'type "C:\\x\\index.html"', "curl https://example.com",
++    "msedge --headless --print-to-pdf=C:\\x\\a.pdf C:\\x\\index.html", "python -c \"open('a.html','w').write('start chrome')\"", "npm start", 'copy start.html chrome.html',
++    "python -c \"import requests; requests.get('https://example.com')\"",
++])
++def test_working_with_pages_by_command_is_allowed(command):
++    assert check_bash_safety(command, platform="win32") is None
+diff --git a/tests/test_local_model.py b/tests/test_local_model.py
+index 1f9978e..3955fd5 100644
+--- a/tests/test_local_model.py
++++ b/tests/test_local_model.py
+@@ -8,11 +8,11 @@ from skydive_agent.config import LLMConfig
+ from skydive_agent.llm.client import UnifiedDualModeLLM
+ from skydive_agent.types import ScreenFrame
+ 
+-FIELDS = {"task_completed", "should_continue", "next_action_plan"}
++FIELDS = {"task_completed", "should_continue", "next_action_plan", "command"}
+ ASKED = [{"role": "user", "content": "[MODE: LOW_THINK_REFLECT]\nIs it done?"}]
+ 
+ 
+-def test_a_check_by_qwen4_is_held_to_its_three_fields():
++def test_a_check_by_qwen4_is_held_to_its_fields():
+     form = UnifiedDualModeLLM(LLMConfig(dialect="qwen4")).build_low_reflect_payload(ASKED)["response_format"]
+     assert form["type"] == "json_schema"
+     schema = form["json_schema"]["schema"]

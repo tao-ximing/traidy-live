@@ -1,0 +1,20 @@
+Build the fastest compatible six-part gaming PC under AUD 2000 using all three shops. Use the catalogue's performance score. Put part names, vendors and prices in Excel with a formula total.
+Find the cheapest Sydney to Melbourne Friday afternoon return Sunday evening trip including 20 kg checked luggage each way. Compare three options with flight IDs and final prices. Do not book.
+Read three independent headphone reviews and local prices. Recommend the highest equal-weight mean score under AUD 300. Give its price, average for each of ANC, sound, comfort and battery, and name all three review sources.
+Which in-stock new first-party VX27-Q monitor costs least delivered? Exclude ex-tax listings. Give seller, exact model and total price.
+Clean all 200 Excel records. Trim names and standardize dates to ISO. Merge by customer ID, keeping valid data. Separate missing email records into Review. Preserve all valid customers.
+Analyze 12 months of sales in Excel by region. Calculate total revenue, aggregate profit margin and monthly revenue growth. Highlight negative growth red, plot monthly trends and report the three lowest-margin regions, worst first.
+Reconcile orders and bills by order ID, net of refunds. Write only discrepancies to Excel with ID, reason (duplicate, price, quantity or missing), and billed minus expected. Total the signed differences.
+In the six-page Word report make all section headings 16 pt bold, move section 3 immediately after 1, remove the duplicate paragraph and update the contents. Preserve the image, table, footnote and unrelated formatting.
+Set Voice to -6 dB and Music to -18 dB. Mute channel 3. Pan channel 1 left 30 percent. Enable reverb on Voice only. Leave everything else unchanged.
+Recreate the flowchart at left on the blank right canvas. Match labels, positions, colors and directed connections.
+Put the red circle behind the blue rectangle. Rotate the yellow triangle to 45 degrees. Center each shape horizontally without changing heights. Lock the background.
+Cut seconds 4 through 7 from the original second clip. Move clip C before A. Crossfade C into A for one second. Halve the music volume.
+In an isolated Luanti creative world, approach the marked tree, look up and remove three trunk blocks. Bridge the stream, then build and enter a small house with a roof, window, light and door. Close the door from inside.
+Clear all 20 tickets, including arrivals. Always take the most urgent available first, then the oldest among ties. Do not process any twice.
+Fill five pages of the application from the supplied profile, respecting conditional fields. Verify the summary and stop before submission.
+Sort 12 items into their matching categories. Check every item, handle failed operations and delayed changes, then finish.
+From the order portal find all unshipped orders above AUD 500. Build an Excel summary with IDs, dates and amounts. Write a Word briefing giving the count, total amount and earliest date.
+Sort 30 virtual files by date. [After seven moves] Change of plan. Sort everything by type instead, including the ones already moved.
+Click green targets as they appear. Never click red. Stop aiming if the target changes to red. Continue for 60 seconds.
+Open a blank document. | Put it left. | Open Calculator. | Put it right. | Calculate 127 times 36. | Use mouse clicks. | Subtract 18. | Write it on the left. | Wait, title first. | Calculation Results. | Bold and center it. | Answer below. | Make the answer red. | Stop. | Continue.

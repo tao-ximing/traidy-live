@@ -1,0 +1,605 @@
+diff --git a/src/skydive_agent/actions/bash_tool.py b/src/skydive_agent/actions/bash_tool.py
+index 9696f25..935769e 100644
+--- a/src/skydive_agent/actions/bash_tool.py
++++ b/src/skydive_agent/actions/bash_tool.py
+@@ -282,6 +282,22 @@ def refused(command: str, reason: str) -> BashExecResult:
+     return BashExecResult(command=command, exit_code=-1, stdout="", stderr=reason, elapsed_ms=0.0, blocked=True, block_reason=reason)
+ 
+ 
++async def _end(proc: asyncio.subprocess.Process) -> None:
++    """End a command together with what it runs."""
++    if proc.returncode is not None:
++        return
++    try:
++        if _is_windows():
++            from .end_command import end_tree
++
++            end_tree(proc.pid)
++        if proc.returncode is None:
++            proc.kill()
++        await asyncio.wait_for(proc.wait(), timeout=2.0)
++    except (OSError, TimeoutError) as e:
++        print(f"[COMMAND] could not be ended: {type(e).__name__}: {e}", flush=True)
++
++
+ async def run_safe_bash(
+     command: str,
+     *,
+@@ -314,12 +330,11 @@ async def run_safe_bash(
+             stderr=err,
+             elapsed_ms=elapsed,
+         )
++    except asyncio.CancelledError:  # the user has said stop
++        await _end(proc)
++        raise
+     except TimeoutError:
+-        try:
+-            proc.kill()
+-            await proc.wait()
+-        except Exception:
+-            pass
++        await _end(proc)
+         return BashExecResult(
+             command=command,
+             exit_code=-1,
+diff --git a/src/skydive_agent/actions/end_command.py b/src/skydive_agent/actions/end_command.py
+new file mode 100644
+index 0000000..452a511
+--- /dev/null
++++ b/src/skydive_agent/actions/end_command.py
+@@ -0,0 +1,69 @@
++"""End a command together with the programs it runs (Windows), in a few milliseconds.
++
++`start` makes the program it opens a child of the command. So only what works for a shell is ended, never Word or a browser.
++"""
++from __future__ import annotations
++
++import ctypes
++from ctypes import wintypes
++
++_WORKERS = {"cmd", "python", "pythonw", "py", "node", "powershell", "pwsh", "git", "robocopy", "xcopy", "curl", "ffmpeg", "findstr", "tar", "timeout", "ping"}
++_SNAPSHOT_PROCESSES = 0x2
++_TERMINATE, _QUERY = 0x1, 0x1000
++
++
++class _Entry(ctypes.Structure):
++    _fields_ = [
++        ("size", wintypes.DWORD), ("usage", wintypes.DWORD), ("pid", wintypes.DWORD), ("heap", ctypes.c_size_t), ("module", wintypes.DWORD),
++        ("threads", wintypes.DWORD), ("parent", wintypes.DWORD), ("priority", wintypes.LONG), ("flags", wintypes.DWORD), ("name", wintypes.WCHAR * 260),
++    ]
++
++
++def _kernel() -> ctypes.WinDLL:
++    k = ctypes.WinDLL("kernel32", use_last_error=True)
++    k.CreateToolhelp32Snapshot.restype = k.OpenProcess.restype = wintypes.HANDLE
++    k.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
++    k.Process32FirstW.argtypes = k.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_Entry)]
++    k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
++    k.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
++    k.CloseHandle.argtypes = [wintypes.HANDLE]
++    k.GetProcessTimes.argtypes = [wintypes.HANDLE, *[ctypes.POINTER(wintypes.FILETIME)] * 4]
++    return k
++
++
++def _children(k: ctypes.WinDLL) -> dict[int, list[tuple[int, str]]]:
++    snapshot, entry, out = k.CreateToolhelp32Snapshot(_SNAPSHOT_PROCESSES, 0), _Entry(size=ctypes.sizeof(_Entry)), {}
++    more = k.Process32FirstW(snapshot, ctypes.byref(entry))
++    while more:
++        out.setdefault(entry.parent, []).append((entry.pid, entry.name.lower().removesuffix(".exe")))
++        more = k.Process32NextW(snapshot, ctypes.byref(entry))
++    k.CloseHandle(snapshot)
++    return out
++
++
++def _born(k: ctypes.WinDLL, handle: int) -> int:
++    times = [wintypes.FILETIME() for _ in range(4)]
++    k.GetProcessTimes(handle, *map(ctypes.byref, times))
++    return times[0].dwHighDateTime << 32 | times[0].dwLowDateTime
++
++
++def end_tree(pid: int) -> None:
++    """The process itself and every worker below it. A number that Windows gave out again is told apart by its age."""
++    k = _kernel()
++    children = _children(k)
++
++    def end(pid: int, not_before: int) -> None:
++        handle = k.OpenProcess(_TERMINATE | _QUERY, False, pid)
++        if not handle:
++            return
++        try:
++            born = _born(k, handle)
++            if born < not_before:
++                return
++            k.TerminateProcess(handle, 1)
++            for child, name in children.get(pid, []):
++                if name in _WORKERS:
++                    end(child, born)
++        finally:
++            k.CloseHandle(handle)
++    end(pid, 0)
+diff --git a/src/skydive_agent/agent/runtime.py b/src/skydive_agent/agent/runtime.py
+index 8fa18d6..a2e45d7 100644
+--- a/src/skydive_agent/agent/runtime.py
++++ b/src/skydive_agent/agent/runtime.py
+@@ -42,6 +42,7 @@ from ..llm.client import DualModeLLM, UnifiedDualModeLLM
+ from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
+ from .prompts import build_system_prompt
+ from .reflector import PostActionReflector
++from .said import MORE, Said, means_go_on, means_stop, taken_up_again
+ 
+ EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
+ _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
+@@ -90,6 +91,9 @@ class SkyDiveRuntime:
+         self.originals = Originals(self.history.session_dir, open_documents=(lambda: []) if self.cfg.agent.dry_run else office_documents)
+         self._keeping: asyncio.Task[None] | None = None
+         self._opened: set[str] = set()  # documents that commands of this task have opened for the user
++        self._said = Said()
++        self._closing = False  # the running task is over and only tells its result: it takes no more words
++        self._stopped_goal: str | None = None  # what "go on" means
+         self._asked: dict[str, Any] = {}  # which step and picture the running model call is about
+         if hasattr(self.llm, "on_call"):
+             self.llm.on_call = self._note_call
+@@ -642,7 +646,35 @@ class SkyDiveRuntime:
+         if task is not None and not task.done() and task is not asyncio.current_task():
+             task.cancel()
+ 
++    @property
++    def takes_words(self) -> bool:
++        """True while a task of the user runs: what is said then belongs to it."""
++        running = self._active_task is not None and not self._active_task.done()
++        return self.cfg.agent.add_while_running and running and self._state == "running" and not self._closing
++
++    async def make_room(self) -> None:
++        """Before a new task: a finished one tells its result to the end, any other is stopped."""
++        if self._active_task is not None and self._closing:
++            await asyncio.gather(asyncio.shield(self._active_task), return_exceptions=True)
++        elif not self.is_idle:
++            await self.stop_current(reason="superseded_by_new_input")
++
++    async def _while_running(self, text: str, source: str) -> dict[str, Any]:
++        """A sentence during a task: stop it or make the sentence part of it."""
++        if means_stop(text):
++            await self.stop_current(reason="user_stop")
++            return {"status": "stopped", "goal": text}
++        self._said.add(text)
++        self.history.log_user_input(text, source=source)
++        await self._emit("input.added", source=source, text=text, goal=self._current_goal)
++        self._resume_event.set()
++        self._live_speech_event.set()  # ends a `wait`
++        self._live_stream_event.set()
++        return {"status": "added", "goal": text}
++
+     async def stop_current(self, reason: str = "user_stop") -> None:
++        if self._state == "running" and self._current_goal and (reason in ("user_esc", "user_stop") or reason.startswith("nack:")):
++            self._stopped_goal = self._said.with_goal(self._current_goal)
+         self._cancel_event.set()
+         self._resume_event.set()  # unblock any paused worker so cancellation finishes immediately
+         self._drop_queued_partial()
+@@ -677,13 +709,20 @@ class SkyDiveRuntime:
+         goal = text.strip()
+         if not goal:
+             raise ValueError("empty input text")
++        if self.takes_words:
++            task = self._active_task
++            done = await self._while_running(goal, source)
++            return await asyncio.shield(task) if wait and done["status"] == "added" and task is not None else done
+ 
+         if self._prefill_task is not None and not self._prefill_task.done():
+             self._prefill_task.cancel()
+             await asyncio.gather(self._prefill_task, return_exceptions=True)
+             self._prefill_task = None
+-        if self._active_task is not None and not self._active_task.done():
+-            await self.stop_current(reason="superseded_by_new_input")
++        await self.make_room()
++        if self._stopped_goal and means_go_on(goal):
++            goal = taken_up_again(self._stopped_goal)
++        self._stopped_goal = None
++        self._said, self._closing = Said(), False
+ 
+         self._cancel_event.clear()
+         self._resume_event.set()
+@@ -1196,7 +1235,7 @@ class SkyDiveRuntime:
+                     fast_user_text = (
+                         f"[MODE: FAST_ACTION]\n"
+                         f"Timestamp: {format_ts()}\n"
+-                        f"Goal: {goal}\n"
++                        f"Goal: {self._said.with_goal(goal)}\n"
+                         f"{_res_note(res_frame)}"
+                         f"Step: {step}/{self.cfg.agent.max_steps_per_task} (fast {burst_steps}/{self.cfg.agent.fast_burst_max_steps})\n"
+                         f"Previous action: {pending_fast_summary}\n"
+@@ -1243,7 +1282,7 @@ class SkyDiveRuntime:
+                     fast_user_text = (
+                         f"[MODE: FAST_ACTION]\n"
+                         f"Timestamp: {format_ts()}\n"
+-                        f"Goal: {goal}\n"
++                        f"Goal: {self._said.with_goal(goal)}\n"
+                         f"{_res_note(res_frame)}"
+                         f"Step: {step}/{self.cfg.agent.max_steps_per_task}\n"
+                         f"{think_update_note}"
+@@ -1285,6 +1324,7 @@ class SkyDiveRuntime:
+                     action_messages = self.memory.messages()
+ 
+                 self._about_to_ask(step, latest_attached)
++                words_then = len(self._said)
+                 parser = LineActionParser()
+                 raw_chunks: list[str] = []
+                 step_results: list[ActionResult] = []
+@@ -1295,13 +1335,18 @@ class SkyDiveRuntime:
+                         cmd = await cmd_queue.get()
+                         if cmd is None:
+                             return
+-                        if not self._resume_event.is_set():
++                        while not self._resume_event.is_set():
+                             try:
+                                 await asyncio.wait_for(self._resume_event.wait(), timeout=6.0)
+                             except TimeoutError:
+-                                self._resume_event.set()
++                                if not self.vad.in_speech:  # a long sentence is heard to its end
++                                    self._resume_event.set()
+                         if self._cancel_event.is_set():
+                             continue
++                        if len(self._said) > words_then and cmd.verb.lower() not in ("say", "noop", "done", "escalate", "wait"):
++                            # Chosen before the user's last sentence: it may be just what that corrects.
++                            step_results.append(ActionResult(command=cmd, ok=False, error="not done: the user has just said something more"))
++                            continue
+                         if early_partial and cmd.verb.lower() not in _EARLY_PARTIAL_SAFE_VERBS:
+                             res = ActionResult(
+                                 command=cmd,
+@@ -1608,7 +1653,9 @@ class SkyDiveRuntime:
+                         )
+                     needs_reflect = False
+ 
++                needs_reflect = needs_reflect or self._said.unheard
+                 if not needs_reflect:
++                    self._closing = True
+                     all_steps.append({
+                         "step": step,
+                         "fast_ttft_ms": round(ttft_ms, 1) if ttft_ms is not None else None,
+@@ -1692,7 +1739,7 @@ class SkyDiveRuntime:
+                     await self._emit("reflection.started", step=step)
+                     self._about_to_ask(step, post_frame)
+                     report = await self.reflector.evaluate(
+-                        goal=goal,
++                        goal=self._said.with_goal(goal),
+                         step=step,
+                         action_results=burst_action_results,
+                         memory=self.memory,
+@@ -1757,7 +1804,7 @@ class SkyDiveRuntime:
+                                 attached_frames=len(recalled.frames),
+                             )
+                             report = await self.reflector.evaluate_with_recall(
+-                                goal=goal,
++                                goal=self._said.with_goal(goal),
+                                 step=step,
+                                 memory=self.memory,
+                                 recalled=recalled,
+@@ -1787,7 +1834,7 @@ class SkyDiveRuntime:
+                                 elapsed_ms=round(bash_res.elapsed_ms, 1),
+                             )
+                             report = await self.reflector.evaluate_with_bash(
+-                                goal=goal,
++                                goal=self._said.with_goal(goal),
+                                 step=step,
+                                 memory=self.memory,
+                                 bash_result=bash_res,
+@@ -1854,6 +1901,10 @@ class SkyDiveRuntime:
+                     "reflection_usage": report.usage,
+                 })
+ 
++                self._closing = (decision.task_completed or not decision.should_continue) and not self._said.unheard
++                if self._said.unheard:  # said after the last question to the model: the task is not over
++                    decision = decision.model_copy(update={"task_completed": False, "should_continue": True,
++                                                           "next_action_plan": f"{decision.next_action_plan}\n{MORE}".strip()})
+                 if decision.task_completed:
+                     # If the slow model returned `task_completed=true` WITH a user-facing `say "..."` in
+                     # `next_action_plan` (e.g. right after `run_bash` or `recall_history`), deliver that
+@@ -1870,6 +1921,7 @@ class SkyDiveRuntime:
+                     break
+                 active_plan = decision.next_action_plan
+ 
++            self._closing = True
+             # Once model output stops, proactively rollover if >= idle watermark & warm-prefill KV cache!
+             if final_status != "stopped":
+                 llm_url = getattr(getattr(self.llm, "cfg", None), "base_url", "") or ""
+@@ -1903,6 +1955,7 @@ class SkyDiveRuntime:
+         except asyncio.CancelledError:
+             raise
+         except Exception as exc:
++            self._closing = True
+             await self._emit("error", message=str(exc), goal=goal, step=step)
+             if acted_any:
+                 await self._emit("task.completed", status="error", goal=goal, total_steps=step)
+@@ -1920,6 +1973,7 @@ class SkyDiveRuntime:
+                 self.last_action_finished_at = time.monotonic()
+             self._state = "idle"
+             self._current_goal = None
++            self._said, self._closing = Said(), False
+             queued = self._pending_partial_text
+             if early_partial and queued and not self._cancel_event.is_set():
+                 self._pending_partial_text = None
+diff --git a/src/skydive_agent/agent/said.py b/src/skydive_agent/agent/said.py
+new file mode 100644
+index 0000000..2699374
+--- /dev/null
++++ b/src/skydive_agent/agent/said.py
+@@ -0,0 +1,61 @@
++"""What the user says while a task is running.
++
++It does not stop the work: it becomes part of the task, and every later step and check reads it. Only a whole sentence that
++means nothing but "stop" stops, without asking a model.
++"""
++from __future__ import annotations
++
++import re
++
++_MARKS = re.compile(r"[\s。，！？、,.!?…~～]+")
++_STOP = re.compile(
++    r"(?:先|快|赶紧|马上|你|请|那)*"
++    r"(?:停+|停下|停下来|停止|停一下|停一停|暂停|暂停一下|打住|住手|等+|等等|等下|等一下|等一等|等一会儿?|等会儿?|稍等|稍等一下"
++    r"|别动|不要动|别弄了?|别做了|别搞了|不要弄了|不要做了|不做了|不弄了|取消|算了)"
++    r"(?:吧|啊|呀|哦|先|停)*"
++    r"|(?:please)?(?:stop|stopit|stopnow|wait|waitaminute|waitasecond|holdon|holdonasecond|pause|cancel|cancelthat|halt|nevermind)(?:please)?",
++    re.IGNORECASE,
++)
++_GO_ON = re.compile(r"(?:你|请|好|好的|那|可以)*(?:继续|继续吧|继续做|继续弄|接着|接着做|接着弄|接着来)(?:吧|啊)?|(?:please)?(?:continue|goon|carryon|resume)(?:please)?", re.IGNORECASE)
++
++MORE = "The user has said something more, see the goal. Do what it asks for, or answer it with `say`."
++_SINCE = (
++    "While you were working the user has said the following. It belongs to this task; where it conflicts with something earlier, "
++    "the later words count. Answer a question with `say` and go on with the work:"
++)
++_AGAIN = "(The user had stopped this and now says to go on. Look at what is already done and do only the rest.)"
++
++
++def means_stop(text: str) -> bool:
++    return bool(_STOP.fullmatch(_MARKS.sub("", text)))
++
++
++def means_go_on(text: str) -> bool:
++    return bool(_GO_ON.fullmatch(_MARKS.sub("", text)))
++
++
++def taken_up_again(goal: str) -> str:
++    return f"{goal}\n{_AGAIN}"
++
++
++class Said:
++    """The sentences of one task, and how many of them the model has been given."""
++
++    def __init__(self) -> None:
++        self._words: tuple[str, ...] = ()
++        self._given = 0
++
++    def __len__(self) -> int:
++        return len(self._words)
++
++    @property
++    def unheard(self) -> bool:
++        return self._given < len(self._words)
++
++    def add(self, text: str) -> None:
++        self._words = (*self._words, text.strip())
++
++    def with_goal(self, goal: str) -> str:
++        """The goal as the next question to the model has to state it."""
++        self._given = len(self._words)
++        return "\n".join([goal, _SINCE, *(f"- {w}" for w in self._words)]) if self._words else goal
+diff --git a/src/skydive_agent/api/skydive_session.py b/src/skydive_agent/api/skydive_session.py
+index a9bf2fc..da0f38e 100644
+--- a/src/skydive_agent/api/skydive_session.py
++++ b/src/skydive_agent/api/skydive_session.py
+@@ -1007,6 +1007,12 @@ class SkydiveAppSession:
+             return
+         self._watch_paused_by_escape = False
+         self._consecutive_watch_noops = 0
++        if self.runtime.takes_words:
++            if (await self.runtime.submit_text(goal, source=source, wait=False))["status"] == "stopped":
++                await self.emit("say", text="已停下。说“继续”就接着做。" if re.search(r"[\u4e00-\u9fff]", goal) else "Stopped. Say “continue” to go on.")
++            else:
++                await self.set_label("Working", detail="Action")
++            return
+         # If an early-action preparatory step from THIS utterance is nearly done, let it land cleanly
+         # (up to 0.6s) so its newly opened app/frame is ready for the final utterance.
+         if (
+@@ -1024,8 +1030,7 @@ class SkydiveAppSession:
+         if source != "voice":
+             self._pending_asr_elapsed_ms = None
+         # Stop any previous active task/watch FIRST so its `task.stopped` closes the OLD task_id, not the new one!
+-        if not self.runtime.is_idle:
+-            await self.runtime.stop_current(reason="superseded_by_new_input")
++        await self.runtime.make_room()
+         await self._close_active_tasks("stopped", outcome="superseded", reason="superseded_by_new_input")
+         # Never wipe ink that was JUST drawn mid-speech during this exact same voice utterance!
+         keep_utterance_ink = (source == "voice" and self._utterance_emitted_ink)
+diff --git a/src/skydive_agent/config.py b/src/skydive_agent/config.py
+index 4bb3ced..2377c42 100644
+--- a/src/skydive_agent/config.py
++++ b/src/skydive_agent/config.py
+@@ -175,6 +175,8 @@ class AgentConfig:
+     early_action_on_partial: bool = True
+     early_action_min_chars: int = 3
+     early_action_max_per_utterance: int = 5
++    # What is said during a task becomes part of it (False: it stops the task and starts another)
++    add_while_running: bool = True
+     # Slow-model memory recall & controlled bash tool loop
+     allow_slow_bash: bool = True
+     slow_bash_timeout_s: float = 30.0
+diff --git a/src/skydive_agent/types.py b/src/skydive_agent/types.py
+index d98bbe1..ae3ff3a 100644
+--- a/src/skydive_agent/types.py
++++ b/src/skydive_agent/types.py
+@@ -97,6 +97,7 @@ class EngineEvent:
+         "asr.final",
+         "frame.captured",
+         "input.accepted",
++        "input.added",
+         "task.started",
+         "action.emit",
+         "action.result",
+diff --git a/tests/test_said_meanwhile.py b/tests/test_said_meanwhile.py
+new file mode 100644
+index 0000000..af7e397
+--- /dev/null
++++ b/tests/test_said_meanwhile.py
+@@ -0,0 +1,161 @@
++"""Speaking during a task adds to it; only a whole sentence that means stop stops it."""
++import asyncio
++import json
++import sys
++import time
++
++import httpx
++import pytest
++
++from skydive_agent.agent.runtime import SkyDiveRuntime
++from skydive_agent.agent.said import means_go_on, means_stop
++from skydive_agent.config import AppConfig
++from skydive_agent.llm.client import UnifiedDualModeLLM
++from tests_command import answer
++
++
++@pytest.mark.parametrize("text", ["停", "停停停！", "停一下。", "等一下", "等等，", "先停一下吧", "别动", "算了", "取消", "Stop.", "wait", "hold on", "please stop"])
++def test_a_whole_sentence_that_means_stop(text):
++    assert means_stop(text)
++
++
++@pytest.mark.parametrize("text", ["停车场在哪", "把音乐停一下", "等一下再发给他", "不对，是左边那个", "取消第三行的合并", "stop the music", "wait for the page and click ok", "继续", "嗯", ""])
++def test_a_sentence_that_only_contains_such_a_word(text):
++    assert not means_stop(text)
++
++
++def test_going_on():
++    assert means_go_on("继续吧。") and means_go_on("好的继续") and means_go_on("go on") and not means_go_on("继续往下写三段")
++
++
++class Engine:
++    """Checks and fast answers in a given order; `then(n)` is awaited while question n is open."""
++
++    def __init__(self, checks, fast=('escalate "look"',), then=None):
++        self.checks, self.fast, self.then = checks, fast, then
++        self.asked, self.fast_asked = [], []
++
++    async def __call__(self, request):
++        body = json.loads(request.content)
++        text = str(body["messages"][-1]["content"])
++        if body["stream"]:
++            self.fast_asked.append(text)
++            line = self.fast[min(len(self.fast_asked), len(self.fast)) - 1]
++            return httpx.Response(200, text="data: " + json.dumps({"choices": [{"delta": {"content": line + "\n"}}]}) + "\n\ndata: [DONE]\n\n")
++        self.asked.append(text)
++        n = len(self.asked)
++        if self.then:
++            await self.then(n)
++        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(self.checks[min(n, len(self.checks)) - 1])}}]})
++
++
++def start(tmp_path, engine):
++    cfg = AppConfig()
++    cfg.context.runs_dir, cfg.agent.reflect_mode, cfg.llm.dialect = str(tmp_path), "always", "qwen4"
++    return SkyDiveRuntime(cfg, llm=UnifiedDualModeLLM(cfg.llm, http_client=httpx.AsyncClient(transport=httpx.MockTransport(engine))))
++
++
++def test_a_sentence_reaches_the_next_check_between_two_commands_and_nothing_stops(tmp_path):
++    async def go():
++        async def then(n):
++            if n == 1:
++                assert (await rt.submit_text("只要三月的", source="voice", wait=False))["status"] == "added"
++        engine = Engine([answer("", "echo one"), answer("", "echo two"), answer(done=True)], then=then)
++        rt, events = start(tmp_path, engine), []
++        rt.on_event(lambda e: events.append(e.type))
++        result = await rt.submit_text("整理账单", wait=True)
++        await rt.aclose()
++        return result, engine.asked, events
++    result, asked, events = asyncio.run(go())
++    assert result["status"] == "completed" and result["goal"] == "整理账单"
++    assert "只要三月的" not in asked[0] and "整理账单" in asked[1] and "只要三月的" in asked[1] and "只要三月的" in asked[2]
++    assert events.count("bash.result") == 2 and "input.added" in events and events.count("task.started") == 1
++
++
++def test_a_sentence_during_the_last_check_is_still_worked_on(tmp_path):
++    async def go():
++        async def then(n):
++            if n == 1:
++                await rt.submit_text("再加一个标题", wait=False)
++        engine = Engine([answer(done=True)], then=then)
++        rt = start(tmp_path, engine)
++        await rt.submit_text("写一份通知", wait=True)
++        await rt.aclose()
++        return engine
++    engine = asyncio.run(go())
++    assert len(engine.asked) == 2 and "再加一个标题" in engine.fast_asked[1] and "再加一个标题" in engine.asked[1]
++
++
++def test_a_click_chosen_before_the_sentence_is_not_carried_out(tmp_path):
++    async def go():
++        engine = Engine([answer(done=True)], fast=["click 10 10", 'done "ok"'])
++        rt, results = start(tmp_path, engine), []
++        rt.on_event(lambda e: results.append(e.data["raw"]) if e.type == "action.result" else None)
++        rt.on_event(lambda e: rt.set_soft_pause(True) if e.type == "task.started" else None)  # the user begins to speak
++        task = asyncio.create_task(rt.submit_text("点一下保存", wait=True))
++        await asyncio.sleep(0.3)
++        assert not results
++        await rt.submit_text("不对，点取消那个按钮", wait=False)
++        await task
++        await rt.aclose()
++        return results, engine
++    results, engine = asyncio.run(go())
++    assert "click 10 10" not in results
++    assert any("不对，点取消那个按钮" in t for t in engine.asked + engine.fast_asked)
++
++
++def test_stop_ends_the_task_and_its_command_at_once_and_go_on_takes_it_up_again(tmp_path):
++    slow = f'"{sys.executable}" -c "import time; time.sleep(3); open(r\'{tmp_path / "late.txt"}\', \'w\')"'
++
++    async def go():
++        engine = Engine([answer("", slow), answer(done=True)])
++        rt, states = start(tmp_path, engine), []
++        rt.on_event(lambda e: states.append((e.type, e.data.get("reason"))))
++        task = asyncio.create_task(rt.submit_text("慢慢来", wait=True))
++        while not any(s[0] == "bash.started" for s in states):
++            await asyncio.sleep(0.02)
++        await asyncio.sleep(0.3)
++        begun = time.perf_counter()
++        said = await rt.submit_text("停一下！", wait=False)
++        took = time.perf_counter() - begun
++        await asyncio.gather(task, return_exceptions=True)
++        assert said["status"] == "stopped" and ("task.stopped", "user_stop") in states and rt.is_idle
++        await asyncio.sleep(max(0, 3.5 - took))
++        await rt.submit_text("继续", wait=True)
++        await rt.aclose()
++        return took, engine
++    took, engine = asyncio.run(go())
++    assert took < 1 and not (tmp_path / "late.txt").exists()
++    assert "慢慢来" in engine.fast_asked[-1] and "go on" in engine.fast_asked[-1]
++
++
++def test_when_idle_a_sentence_starts_a_new_task_without_the_old_words(tmp_path):
++    async def go():
++        async def then(n):
++            if n == 1:
++                await rt.submit_text("old words", wait=False)
++        engine = Engine([answer(done=True)], then=then)
++        rt = start(tmp_path, engine)
++        await rt.submit_text("first", wait=True)
++        seen = len(engine.asked)
++        await rt.submit_text("second", wait=True)
++        await rt.aclose()
++        return engine.asked[seen:]
++    assert all("belongs to this task" not in t for t in asyncio.run(go()))
++
++
++def test_the_old_way_can_be_switched_on(tmp_path):
++    async def go():
++        async def then(n):
++            if n == 1:
++                await asyncio.sleep(5)
++        rt = start(tmp_path, Engine([answer(done=True)], then=then))
++        rt.cfg.agent.add_while_running = False
++        first = asyncio.create_task(rt.submit_text("first", wait=True))
++        await asyncio.sleep(0.3)
++        result = await rt.submit_text("second", wait=False)
++        await rt.stop_current()
++        await asyncio.gather(first, return_exceptions=True)
++        await rt.aclose()
++        return result
++    assert asyncio.run(go())["status"] not in ("added", "stopped")

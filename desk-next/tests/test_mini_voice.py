@@ -1,0 +1,69 @@
+import shutil
+import sys
+import tomllib
+from pathlib import Path
+from types import SimpleNamespace as N
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import mini_serve  # noqa: E402
+import mini_voice  # noqa: E402
+
+PRIVATE = N(is_protected=lambda w: w == "wechat", process_name=lambda w: w + ".exe", root_of=lambda w: w)
+
+
+def refusal(verb, front="word", under=lambda x, y: "wechat" if x > 100 else "word", **args):
+    return mini_serve.refusal(N(verb=verb, args=args), None, PRIVATE, lambda x, y, _: (x, y), under, lambda: front)
+
+
+@pytest.mark.parametrize(("verb", "args"), [("click", dict(x=200, y=5)), ("drag", dict(x1=5, y1=5, x2=200, y2=5)), ("stroke", dict(points=[[5, 5], [6, 6], [200, 5]])), ("scroll", dict(x=200, y=5, dy=3))])
+def test_nothing_is_done_inside_a_private_program(verb, args):
+    assert "wechat.exe" in refusal(verb, **args)
+
+
+def test_keys_go_only_to_a_window_that_may_be_operated():
+    assert refusal("type", front="wechat", text="hi") and refusal("hotkey", front="wechat", keys=["ctrl", "a"])
+    assert refusal("type", text="hi") is None
+
+
+def test_other_windows_and_talking_are_free():
+    assert refusal("click", x=5, y=5) is None and refusal("say", front="wechat", text="x") is None and refusal("open_app", front="wechat", text="Word") is None
+
+
+def test_the_voice_settings_are_those_of_the_tests_and_it_only_acts_when_spoken_to(tmp_path):
+    made = tomllib.loads(mini_voice.settings((mini_voice.MINI / "config.toml").read_text(encoding="utf-8"), tmp_path))
+    assert made["context"]["max_tokens"] == 65536 and made["context"]["runs_dir"] == tmp_path.as_posix()
+    assert made["agent"]["proactive_screen_watch"] is False and made["agent"]["early_action_on_partial"] is False
+
+
+def test_commands_get_no_keys_and_their_own_python(monkeypatch):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "x")
+    env = mini_voice.environment()
+    assert not [k for k in env if "DEEPSEEK" in k] and env["PATH"].startswith(str(mini_voice.SHELL_PYTHON))
+    assert shutil.which("find", path=env["PATH"]).lower().endswith("system32\\find.exe")
+
+
+@pytest.mark.parametrize("command", [
+    r'dir "C:\Users\x\Documents\WeChat Files\abc"', r"type C:\Users\x\.ssh\id_rsa", "taskkill /IM Weixin.exe", "cmdkey /list",
+    r'''python - <<'EOF'
+open("C:\\Users\\x\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Login Data")
+EOF''', "net user x y /add", "Set-MpPreference -DisableRealtimeMonitoring 1", r'reg add "HKLM\SOFTWARE\x" /v a', r"rd /s /q C:\Users\x\Pictures",
+    r"powershell -c Remove-Item C:\a -Recurse", "python -c \"import shutil; shutil.rmtree('C:/a')\"", r"del /q /s C:\a", "rm -rf /c/a"])
+def test_a_command_leaves_private_things_and_the_system_alone(command):
+    assert mini_serve.forbidden(command)
+
+
+@pytest.mark.parametrize("command", [
+    r'python -c "print(open(r\"C:\Users\x\Documents\notes.txt\").read())"', r"move C:\a\b.txt C:\a\c", r"del C:\a\b.txt", r"dir /s C:\a",
+    "reg add HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize /v AppsUseLightTheme /d 0", "echo Slack and Notion are chat programs",
+    "powershell -c Get-ChildItem C:\\a -Recurse", "powershell -c \"Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('C:\\a','OnlyErrorDialogs','SendToRecycleBin')\"",
+    "python -m http.server --help"])
+def test_ordinary_commands_run(command):
+    assert mini_serve.forbidden(command) is None
+
+
+def test_the_check_of_the_shell_itself_comes_first():
+    bash = N(check_bash_safety=lambda command, **_: "own" if command == "x" else None)
+    mini_serve.guard_commands(bash)
+    assert bash.check_bash_safety("x") == "own" and bash.check_bash_safety("cmdkey /list") and bash.check_bash_safety("dir") is None

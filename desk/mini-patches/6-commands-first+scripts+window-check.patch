@@ -1,0 +1,381 @@
+diff --git a/src/skydive_agent/actions/bash_tool.py b/src/skydive_agent/actions/bash_tool.py
+index 935769e..107a398 100644
+--- a/src/skydive_agent/actions/bash_tool.py
++++ b/src/skydive_agent/actions/bash_tool.py
+@@ -8,6 +8,7 @@ from __future__ import annotations
+ 
+ import asyncio
+ import locale
++import os
+ import re
+ import sys
+ import time
+@@ -100,7 +101,8 @@ def _opens_browser(command: str) -> bool:
+ 
+ 
+ MISPLACED = "a command inside next_action_plan is not run"
+-OPENED = "this file has already been opened for the user in this task"
++OPENED = "this file is already open on the screen"
++WILL_NOT_OPEN = "this file was opened twice and no window came"
+ _FETCH = "windows are not brought to the front by command"
+ _FETCHES = re.compile(r"\b(?:SetForegroundWindow|BringWindowToTop|SwitchToThisWindow|AppActivate|ShowWindow(?:Async)?)\s*\(", re.IGNORECASE)
+ _OPENERS = re.compile(_WIN_START + r"(?:start|start-process|saps|explorer(?:\.exe)?|invoke-item|ii)\s([^\n&|;]*)|\bstartfile\s*\(([^\n)]*)", re.IGNORECASE)
+@@ -116,7 +118,8 @@ def opened_files(command: str) -> set[str]:
+ 
+ # What to do instead of a refused command. The others need the user's word.
+ _INSTEAD = {
+-    OPENED: 'Nothing was run. The user does not need it a second time: finish what is left, or end the task and tell the result with `say "..."`.',
++    OPENED: 'Nothing was run. The user can see it: finish what is left, or end the task and tell the result with `say "..."`.',
++    WILL_NOT_OPEN: 'Nothing was run. The work does not depend on it: do not look for another way to show it. Finish what is left, then end the task and tell the result and where the file is with `say "..."`.',
+     _FETCH: (
+         "Nothing was run. Work done by commands needs no window: its proof is what a command reads back. "
+         'If the next step really is to click or type in a program, write `open_app "..."` in next_action_plan.'
+@@ -162,6 +165,24 @@ def normalize_bash_command(command: str, *, platform: str | None = None) -> str:
+     return cmd or original
+ 
+ 
++# `python - <<'EOF'` is how every model writes a script of several lines, but cmd.exe has no such form.
++_SCRIPT = re.compile(
++    r"^(?P<before>[^\n]*?\b(?:python|py)(?:3|w)?(?:\.exe)?\"?)(?P<dash>\s+-)?(?P<args>[^\n<]*?)\s*<<-?\s*(?P<q>['\"]?)(?P<end>\w+)(?P=q)[ \t]*\n"
++    r"(?P<script>.*?)(?:\n(?P=end)[ \t]*(?:\n|$|(?=&))(?P<after>.*))?$",
++    re.DOTALL | re.IGNORECASE,
++)
++
++
++def split_script(command: str) -> tuple[str, str | None]:
++    """The line for cmd.exe and the script that the Python in it reads from its input; None when there is no script."""
++    m = _SCRIPT.match(command.replace("\r\n", "\n"))
++    if m is None:
++        return command, None
++    after = " ".join((m["after"] or "").split("\n")).strip()
++    line = f"{m['before']} -{m['args'].rstrip()}" + (f" {after}" if after.startswith("&") else f" && {after}" if after else "")
++    return line, m["script"].rstrip("\n") + "\n"
++
++
+ def _windows_fallback_encodings() -> tuple[str, ...]:
+     """Encodings to try after UTF-8 on Windows: console OEM code page first, then the ANSI code page.
+ 
+@@ -311,14 +332,18 @@ async def run_safe_bash(
+     if reason is not None:
+         return refused(command, reason)
+ 
++    line, script = split_script(command) if _is_windows() else (command, None)
+     proc = await asyncio.create_subprocess_shell(
+-        command,
++        line,
+         cwd=str(cwd),
++        stdin=None if script is None else asyncio.subprocess.PIPE,
+         stdout=asyncio.subprocess.PIPE,
+         stderr=asyncio.subprocess.PIPE,
++        env=None if script is None else {**os.environ, "PYTHONUTF8": "1"},
+     )
+     try:
+-        raw_out, raw_err = await asyncio.wait_for(proc.communicate(), timeout=max(1.0, timeout_s))
++        given = None if script is None else script.encode("utf-8")
++        raw_out, raw_err = await asyncio.wait_for(proc.communicate(given), timeout=max(1.0, timeout_s))
+         elapsed = (time.perf_counter() - t0) * 1000.0
+         # Kept whole for the log; `format_text` cuts what the model gets.
+         out = decode_process_output(raw_out)[:_LOG_CHARS]
+diff --git a/src/skydive_agent/actions/windows_seen.py b/src/skydive_agent/actions/windows_seen.py
+new file mode 100644
+index 0000000..6286063
+--- /dev/null
++++ b/src/skydive_agent/actions/windows_seen.py
+@@ -0,0 +1,43 @@
++"""Has a file that was opened come up on the screen? Asked from Windows, so nobody has to look for it (Windows only)."""
++from __future__ import annotations
++
++import re
++import sys
++import time
++from pathlib import PurePath
++
++
++def titles() -> list[str]:
++    """Titles of the visible windows, the front one first."""
++    if sys.platform != "win32":
++        return []
++    import ctypes
++    from ctypes import wintypes
++
++    user32, out = ctypes.windll.user32, []
++
++    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
++    def each(window: int, _: int) -> bool:
++        length = user32.GetWindowTextLengthW(window)
++        if length and user32.IsWindowVisible(window) and not user32.IsIconic(window):
++            text = ctypes.create_unicode_buffer(length + 1)
++            user32.GetWindowTextW(window, text, length + 1)
++            out.append(text.value)
++        return True
++
++    user32.EnumWindows(each, 0)
++    return out
++
++
++def shown(names: set[str]) -> dict[str, str]:
++    """Which of these files have a window, and its title."""
++    seen = titles()
++    found = {n: re.compile(rf"(?<!\w){re.escape(PurePath(n).stem)}(?!\w)", re.IGNORECASE) for n in names}
++    return {n: title for n, name in found.items() if (title := next((t for t in seen if name.search(t)), None))}
++
++
++def wait_for(names: set[str], seconds: float = 6.0) -> dict[str, str]:
++    end = time.monotonic() + seconds
++    while len(found := shown(names)) < len(names) and time.monotonic() < end:
++        time.sleep(0.2)
++    return found
+diff --git a/src/skydive_agent/agent/prompts.py b/src/skydive_agent/agent/prompts.py
+index ae72dd4..c2fa56d 100644
+--- a/src/skydive_agent/agent/prompts.py
++++ b/src/skydive_agent/agent/prompts.py
+@@ -14,9 +14,24 @@ from ..actions.executor import normalize_device_target
+ # `cmd.exe` on Windows hosts. Only Windows hosts get this hint, so other hosts keep their prompt unchanged.
+ _WINDOWS_RUN_BASH_HINT = (
+     " On this Windows host it runs through `cmd.exe`: use cmd syntax (`dir`, `type`, `copy`) "
+-    "instead of POSIX tools (`ls`, `cat`), and do not wrap the command in `cmd /c`."
++    "instead of POSIX tools (`ls`, `cat`), and do not wrap the command in `cmd /c`. "
++    "Anything longer than one statement is a script: `python - <<'EOF'`, a new line, the script as it would stand in a file, a new line, `EOF`."
+ )
+ 
++# Only for a Windows desktop controlled from itself: there a command does in a second what takes a minute of clicks.
++_COMMANDS_FIRST_FAST = (
++    "   - **Commands first**: work on files, folders, documents, tables, slides, code and data is done by command, also when the document is "
++    "open on the screen: emit `escalate \"...\"` at once, without a click. The screen is for what only the screen can do: web pages, games, "
++    "drawing, and programs that take no commands.\n"
++)
++_COMMANDS_FIRST_CHECK = (
++    "   - **Commands first**: whenever a command can do or find out the next step, use `command`; plan clicks only for what only the screen can do. "
++    "A document that is open in Word, Excel or PowerPoint is changed where it is open, never by closing the program or writing the file behind it: "
++    "`win32com.client.GetActiveObject('Word.Application')` (`Excel.Application`, `PowerPoint.Application`) in Python, then `Save()`.\n"
++)
++_FAST_ANCHOR = "   - For questions, summaries, or replies needing no GUI clicks"
++_CHECK_ANCHOR = "   - **Memory Range Recall & Bash Tools (Slow Model Only)**"
++
+ _PLATFORM_PROMPT_PROFILES: dict[str, dict[str, str]] = {
+     "macos": {
+         "device_intro": "You can BOTH operate the user's macOS desktop AND reply to the user with a floating desktop pop-up via `say`.",
+@@ -153,9 +168,17 @@ def build_system_prompt(target: str = "macos", *, host_platform: str | None = No
+     """
+     resolved = normalize_device_target(target)
+     profile = _PLATFORM_PROMPT_PROFILES.get(resolved, _PLATFORM_PROMPT_PROFILES["macos"])
+-    shell_hint = _WINDOWS_RUN_BASH_HINT if (host_platform or sys.platform) == "win32" else ""
++    on_windows = (host_platform or sys.platform) == "win32"
++    shell_hint = _WINDOWS_RUN_BASH_HINT if on_windows else ""
++    template = _SYSTEM_PROMPT_TEMPLATE
++    if on_windows and resolved == "windows":
++        template = (
++            template.replace(_FAST_ANCHOR, _COMMANDS_FIRST_FAST + _FAST_ANCHOR)
++            .replace(_CHECK_ANCHOR, _COMMANDS_FIRST_CHECK + _CHECK_ANCHOR)
++            .replace("Always inspect the latest screenshot first.", "For a step that needs the screen, inspect the latest screenshot first.")
++        )
+     return (
+-        _SYSTEM_PROMPT_TEMPLATE
++        template
+         .replace("__RUN_BASH_SHELL_HINT__", shell_hint)
+         .replace("__DEVICE_INTRO__", profile["device_intro"])
+         .replace("__STROKE_HINT__", profile["stroke_hint"])
+diff --git a/src/skydive_agent/agent/reflector.py b/src/skydive_agent/agent/reflector.py
+index 1367d9d..7958f4e 100644
+--- a/src/skydive_agent/agent/reflector.py
++++ b/src/skydive_agent/agent/reflector.py
+@@ -125,7 +125,7 @@ class PostActionReflector:
+             f"{loop_block}"
+             "Critically verify from the screenshot whether the ENTIRE goal (including visual quality and completeness) is truly achieved. "
+             "If you need earlier interactions/screenshots, write `recall_history ...` in next_action_plan; what a shell command can do or find out goes in `command`. "
+-            "Otherwise write a clear ordered milestone plan in next_action_plan (with exact pixel coordinates for the immediate next step). "
++            "Only for what the screen alone can do, write a clear ordered milestone plan in next_action_plan (with exact pixel coordinates for the immediate next step). "
+             "Return strict JSON with exact keys: task_completed, should_continue, next_action_plan, command."
+         )
+         return await self._run_reflect_turn(
+diff --git a/src/skydive_agent/agent/runtime.py b/src/skydive_agent/agent/runtime.py
+index a2e45d7..6e25778 100644
+--- a/src/skydive_agent/agent/runtime.py
++++ b/src/skydive_agent/agent/runtime.py
+@@ -17,7 +17,17 @@ from typing import Any, Awaitable, Callable
+ 
+ from PIL import Image, ImageDraw
+ 
+-from ..actions.bash_tool import MISPLACED, OPENED, BashExecResult, clean_command, opened_files, parse_bash_directive, refused, run_safe_bash
++from ..actions.bash_tool import (
++    MISPLACED,
++    OPENED,
++    WILL_NOT_OPEN,
++    BashExecResult,
++    clean_command,
++    opened_files,
++    parse_bash_directive,
++    refused,
++    run_safe_bash,
++)
+ from ..actions.executor import (
+     ActionExecutor,
+     DryRunExecutor,
+@@ -31,6 +41,7 @@ from ..actions.executor import (
+     normalize_device_target,
+ )
+ from ..actions.parser import LineActionParser, match_instant_clear, match_instant_partial_prep, parse_action_line
++from ..actions.windows_seen import shown, wait_for
+ from ..audio.asr import FastASR, make_asr
+ from ..audio.vad import StreamingVAD, make_vad
+ from ..config import AppConfig
+@@ -90,7 +101,7 @@ class SkyDiveRuntime:
+         self.journal.write("session.start", **describe(self.cfg), system_prompt=build_system_prompt(self._resolved_target()))
+         self.originals = Originals(self.history.session_dir, open_documents=(lambda: []) if self.cfg.agent.dry_run else office_documents)
+         self._keeping: asyncio.Task[None] | None = None
+-        self._opened: set[str] = set()  # documents that commands of this task have opened for the user
++        self._opened: dict[str, int] = {}  # documents that commands of this task have opened for the user, and how often
+         self._said = Said()
+         self._closing = False  # the running task is over and only tells its result: it takes no more words
+         self._stopped_goal: str | None = None  # what "go on" means
+@@ -293,9 +304,11 @@ class SkyDiveRuntime:
+     async def _run_command(self, command: str, step: int) -> BashExecResult:
+         """Run one command of the model between keeping the files it can reach and finding out what it changed."""
+         opens = opened_files(command)
+-        if opens & self._opened:
++        if opens and all(self._opened.get(n) for n in opens) and len(await asyncio.to_thread(shown, opens)) == len(opens):
+             return refused(command, OPENED)
+-        self._opened |= opens
++        if any(self._opened.get(n, 0) >= 2 for n in opens):
++            return refused(command, WILL_NOT_OPEN)
++        self._opened.update({n: self._opened.get(n, 0) + 1 for n in opens})
+         keep, start = self.originals, time.perf_counter()
+         if self._keeping is not None:
+             await self._keeping
+@@ -309,6 +322,10 @@ class SkyDiveRuntime:
+         changes = await asyncio.to_thread(keep.after)
+         if changes:
+             self.journal.write("files.changed", step=step, note=changes, originals=keep.changed)
++        if opens and not result.blocked and result.exit_code == 0:
++            up = await asyncio.to_thread(wait_for, opens)
++            rows = [f"{n}: on the screen now, window \"{up[n]}\"" if n in up else f"{n}: no window has come; a dialog of the program may be in the way" for n in sorted(opens)]
++            changes = "\n".join(filter(None, [changes, "[OPENED FOR THE USER]", *rows]))
+         return replace(result, changes=changes)
+ 
+     async def _tell_result(self, step: int, text: str, goal: str, frame: ScreenFrame | None) -> None:
+@@ -1034,7 +1051,7 @@ class SkyDiveRuntime:
+             await self._emit("task.started", goal=goal, source=source)
+             if not instant_clear:
+                 self.originals.begin()
+-                self._opened = set()
++                self._opened = {}
+                 self._keeping = asyncio.create_task(asyncio.to_thread(self.originals.look))  # while the model reads the screen
+ 
+         # Capture/prepare initial screenshot for this turn
+diff --git a/tests/test_commands_first.py b/tests/test_commands_first.py
+new file mode 100644
+index 0000000..0e2f91a
+--- /dev/null
++++ b/tests/test_commands_first.py
+@@ -0,0 +1,39 @@
++"""On Windows the model works by command where it can, and can write a script of several lines."""
++import asyncio
++
++import pytest
++
++from skydive_agent.actions.bash_tool import run_safe_bash, split_script
++from skydive_agent.agent.prompts import build_system_prompt
++
++
++def test_only_windows_is_told_to_prefer_commands():
++    windows = build_system_prompt("windows", host_platform="win32")
++    assert windows.count("Commands first") == 2 and "<<'EOF'" in windows and "GetActiveObject" in windows
++    assert "Commands first" not in build_system_prompt("macos", host_platform="darwin")
++    assert "Commands first" not in build_system_prompt("android", host_platform="win32")
++
++
++@pytest.mark.parametrize(("command", "line", "script"), [
++    ("python - <<'EOF'\nfor i in range(2):\n    print(i)\nEOF", "python -", "for i in range(2):\n    print(i)\n"),
++    ('cd /d "C:\\x" && python <<EOF\nprint(1)\nEOF', 'cd /d "C:\\x" && python -', "print(1)\n"),
++    ("python - a.txt <<\"PY\"\r\nprint(1)\r\nPY\r\n&& dir", "python - a.txt && dir", "print(1)\n"),
++    ("python - <<'EOF'\nprint(1)", "python -", "print(1)\n"),
++    ('python -c "print(1)"', 'python -c "print(1)"', None),
++    ("echo a << b", "echo a << b", None),
++])
++def test_a_script_is_taken_out_of_the_command(command, line, script):
++    assert split_script(command) == (line, script)
++
++
++def test_a_script_runs_as_it_is_written(tmp_path):
++    command = "python - <<'EOF'\nname = \"O'Neil \\\"x\\\" 100%\"\nfor word in ['账单', name]:\n    print(word)\nEOF"
++    result = asyncio.run(run_safe_bash(command, cwd=tmp_path))
++    assert result.exit_code == 0, result.stderr
++    assert result.stdout.split("\n")[0].strip() == "账单" and "O'Neil \"x\" 100%" in result.stdout
++    assert result.command == command
++
++
++def test_what_a_script_does_is_checked_too(tmp_path):
++    result = asyncio.run(run_safe_bash("python - <<'EOF'\nimport os\nos.kill(1, 9)\nEOF", cwd=tmp_path))
++    assert result.blocked
+diff --git a/tests/test_memory_and_history.py b/tests/test_memory_and_history.py
+index 4fcd39d..0345590 100644
+--- a/tests/test_memory_and_history.py
++++ b/tests/test_memory_and_history.py
+@@ -241,6 +241,7 @@ def test_interrupt_during_fast_or_slow_preserves_100_percent_kv_cache_prefix(tmp
+     async def _run():
+         llm = SlowReflectInterruptLLM()
+         cfg = AppConfig(vad=VADConfig(backend="energy"))
++        cfg.agent.add_while_running = False  # here the new input has to interrupt
+         rt = SkyDiveRuntime(
+             cfg,
+             llm=llm,
+@@ -315,6 +316,7 @@ def test_interrupt_during_fast_stream_commits_partial_actions_and_preserves_pref
+     async def _run():
+         llm = SlowFastStreamLLM()
+         cfg = AppConfig(vad=VADConfig(backend="energy"))
++        cfg.agent.add_while_running = False  # here the new input has to interrupt
+         rt = SkyDiveRuntime(
+             cfg,
+             llm=llm,
+diff --git a/tests/test_show_once.py b/tests/test_show_once.py
+index 7942b5a..f3839f4 100644
+--- a/tests/test_show_once.py
++++ b/tests/test_show_once.py
+@@ -22,14 +22,41 @@ def test_windows_are_not_fetched_by_command(command):
+     assert "window" in (check_bash_safety(command, platform="win32") or "")
+ 
+ 
+-def test_a_file_is_opened_once_in_a_task_and_then_the_result_is_told(tmp_path, monkeypatch):
+-    ran = []
++@pytest.fixture
++def opened(monkeypatch):
++    """Commands are only noted; `up` holds the files whose window comes."""
++    from skydive_agent.actions.bash_tool import BashExecResult
++    ran, up = [], set()
+ 
+     async def pretend(command, **_):
+         ran.append(command)
+-        from skydive_agent.actions.bash_tool import BashExecResult
+         return BashExecResult(command, 0, "", "", 1.0)
++
++    def seen(names, *_):
++        return {n: f"{n} - Word" for n in names if n in up and ran}
+     monkeypatch.setattr("skydive_agent.agent.runtime.run_safe_bash", pretend)
+-    open_it = answer("show it", 'start "" "C:\\x\\a.docx"')
+-    _, _, asked = run(tmp_path, open_it, answer("again", 'start "" "C:/x/A.docx"'), answer(done=True))
+-    assert len(ran) == 1 and "already been opened" in asked[2] and "say" in asked[2]
++    monkeypatch.setattr("skydive_agent.agent.runtime.shown", seen)
++    monkeypatch.setattr("skydive_agent.agent.runtime.wait_for", seen)
++    return ran, up
++
++
++OPEN = [answer("show it", 'start "" "C:\\x\\a.docx"'), answer("again", 'start "" "C:/x/A.docx"'), answer("again", "start C:/x/a.docx"), answer(done=True)]
++
++
++def test_a_file_that_is_on_the_screen_is_not_opened_again(tmp_path, opened):
++    ran, up = opened
++    up.add("a.docx")
++    _, _, asked = run(tmp_path, OPEN[0], OPEN[1], OPEN[3])
++    assert len(ran) == 1 and "on the screen now" in asked[1] and "already open on the screen" in asked[2]
++
++
++def test_a_file_whose_window_does_not_come_is_tried_once_more_and_then_only_told(tmp_path, opened):
++    ran, _ = opened
++    _, _, asked = run(tmp_path, *OPEN)
++    assert len(ran) == 2 and "no window has come" in asked[1] and "no window came" in asked[3] and "say" in asked[3]
++
++
++def test_a_window_is_recognized_by_the_name_of_its_file(monkeypatch):
++    from skydive_agent.actions import windows_seen
++    monkeypatch.setattr(windows_seen, "titles", lambda: ["Inbox", "Plan 2 - Word", "agreement.docx  -  Word"])
++    assert windows_seen.shown({"plan 2.docx", "agreement.docx", "x.docx"}) == {"plan 2.docx": "Plan 2 - Word", "agreement.docx": "agreement.docx  -  Word"}

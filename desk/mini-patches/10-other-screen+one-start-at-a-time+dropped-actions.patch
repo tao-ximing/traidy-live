@@ -1,0 +1,533 @@
+diff --git a/src/skydive_agent/actions/bash_tool.py b/src/skydive_agent/actions/bash_tool.py
+index fd5d555..8cc48a1 100644
+--- a/src/skydive_agent/actions/bash_tool.py
++++ b/src/skydive_agent/actions/bash_tool.py
+@@ -128,6 +128,11 @@ def opened_files(command: str) -> set[str]:
+     return {name.strip().lower() for text in found for name in _DOCUMENT.findall(text)}
+ 
+ 
++def starts_program(command: str) -> bool:
++    inner = _POWERSHELL_TEXT.search(command)
++    return any(_OPENERS.search(text) for text in (command, inner.group(1) if inner else ""))
++
++
+ # What to do instead of a refused command. The others need the user's word.
+ _INSTEAD = {
+     OPENED: 'Nothing was run. The user can see it: finish what is left, or end the task and tell the result with `say "..."`.',
+diff --git a/src/skydive_agent/actions/parser.py b/src/skydive_agent/actions/parser.py
+index 668bd16..e2751f9 100644
+--- a/src/skydive_agent/actions/parser.py
++++ b/src/skydive_agent/actions/parser.py
+@@ -66,7 +66,7 @@ def _clean_line(raw: str) -> str:
+     return s
+ 
+ 
+-_DONE_BEHIND = re.compile(r"""(?<!\\)(?P<q>["'])\s+done(?:\s+["'].*)?\s*$""", re.DOTALL)  # `say "..." done "..."` in one line
++_DONE_BEHIND = re.compile(r"""(?<!\\)(?P<q>["'])\s*[,;.]?\s*(?:(?:and|then)\s+)?done(?:\s+["'].*)?\s*$""", re.DOTALL)  # `say "..." done "..."` in one line
+ 
+ 
+ def _unquote(s: str) -> str:
+diff --git a/src/skydive_agent/actions/windows_executor.py b/src/skydive_agent/actions/windows_executor.py
+index 2f252db..de0af8f 100644
+--- a/src/skydive_agent/actions/windows_executor.py
++++ b/src/skydive_agent/actions/windows_executor.py
+@@ -27,6 +27,7 @@ from typing import Any
+ from PIL import Image
+ 
+ from ..types import ActionCommand, ActionResult, ScreenFrame
++from .windows_seen import bring_over, front, named, places, show
+ 
+ SYNTHETIC_WIN_TAG = 0x534B5944  # "SKYD"
+ _LAST_SYNTHETIC_ESC_AT: float = 0.0
+@@ -1213,7 +1214,13 @@ class WindowsExecutor:
+                 await asyncio.sleep(ms / 1000.0)
+                 return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+             if verb == "open_app":
+-                await self._open_app(str(cmd.args.get("text", "")))
++                name = str(cmd.args.get("text", ""))
++                if (window := named(name)) is not None:
++                    await asyncio.to_thread(show, window)
++                else:
++                    before, in_front = places(), front()
++                    await self._open_app(name)
++                    await asyncio.to_thread(bring_over, before, in_front)
+                 return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+             if verb == "open_url":
+                 await self._open_url(str(cmd.args.get("text", "")))
+diff --git a/src/skydive_agent/actions/windows_seen.py b/src/skydive_agent/actions/windows_seen.py
+index 6286063..13be00f 100644
+--- a/src/skydive_agent/actions/windows_seen.py
++++ b/src/skydive_agent/actions/windows_seen.py
+@@ -1,10 +1,15 @@
+ """Has a file that was opened come up on the screen? Asked from Windows, so nobody has to look for it (Windows only)."""
+ from __future__ import annotations
+ 
++import json
+ import re
+ import sys
+ import time
++from collections.abc import Callable, Iterable
+ from pathlib import PurePath
++from typing import NamedTuple
++
++_NAMED = 8  # so many windows are named to the model
+ 
+ 
+ def titles() -> list[str]:
+@@ -41,3 +46,118 @@ def wait_for(names: set[str], seconds: float = 6.0) -> dict[str, str]:
+     while len(found := shown(names)) < len(names) and time.monotonic() < end:
+         time.sleep(0.2)
+     return found
++
++
++class Window(NamedTuple):
++    number: int
++    title: str
++    here: bool  # on the main screen, the only one the model sees
++
++
++def open_windows() -> list[Window]:
++    """The programs' windows that can be seen on some screen, the front one first."""
++    if sys.platform != "win32":
++        return []
++    import ctypes
++    from ctypes import wintypes
++
++    user32, dwm, out = ctypes.WinDLL("user32"), ctypes.WinDLL("dwmapi"), []
++    user32.MonitorFromWindow.restype = user32.MonitorFromPoint.restype = wintypes.HMONITOR
++    user32.MonitorFromWindow.argtypes, user32.MonitorFromPoint.argtypes = [wintypes.HWND, wintypes.DWORD], [wintypes.POINT, wintypes.DWORD]
++    main = user32.MonitorFromPoint(wintypes.POINT(0, 0), 1)
++
++    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
++    def each(window: int, _: int) -> bool:
++        length, handle = user32.GetWindowTextLengthW(window), wintypes.HWND(window)
++        helper = user32.GetWindowLongW(handle, -20) & 0x80  # WS_EX_TOOLWINDOW: bars and pop-ups, not a program's window
++        if length and user32.IsWindowVisible(handle) and not user32.IsIconic(handle) and not helper:
++            hidden, text = wintypes.DWORD(0), ctypes.create_unicode_buffer(length + 1)
++            dwm.DwmGetWindowAttribute(handle, 14, ctypes.byref(hidden), 4)  # DWMWA_CLOAKED: kept by Windows, not drawn
++            user32.GetWindowTextW(handle, text, length + 1)
++            if not hidden.value and text.value != "Program Manager":
++                out.append(Window(window, _plain(text.value), user32.MonitorFromWindow(handle, 2) == main))
++        return True
++
++    user32.EnumWindows(each, 0)
++    return out
++
++
++def _plain(title: str) -> str:
++    return " ".join(re.sub(r"[\u200b-\u200f\u2060\ufeff]", "", title).split())
++
++
++def places() -> dict[int, bool]:
++    return {w.number: w.here for w in open_windows()}
++
++
++def elsewhere(windows: Callable[[], list[Window]] = open_windows) -> str:
++    """What is open but not in the picture, for the model. Without this it takes a window on the side screen for not open."""
++    away = [w.title for w in windows() if not w.here]
++    if not away:
++        return ""
++    names = ", ".join(json.dumps(t[:90], ensure_ascii=False) for t in away[:_NAMED]) + (f" and {len(away) - _NAMED} more" if len(away) > _NAMED else "")
++    return f"Open on the user's other screen, not in the picture: {names}. `open_app` with exactly such a title brings that window here.\n"
++
++
++def named(title: str, windows: Callable[[], list[Window]] = open_windows) -> Window | None:
++    return next((w for w in windows() if w.title.casefold() == _plain(title).casefold()), None)
++
++
++def show(window: Window) -> None:
++    """Bring a window that is open to the main screen and to the front."""
++    import ctypes
++    from ctypes import wintypes
++
++    user32, handle = ctypes.WinDLL("user32"), wintypes.HWND(window.number)
++    if not window.here:
++        to_main_screen(window.number)
++    me = ctypes.WinDLL("kernel32").GetCurrentThreadId()
++    other = user32.GetWindowThreadProcessId(wintypes.HWND(front()), None)
++    user32.AttachThreadInput(me, other, True)  # Windows refuses the front place to a program that is not attached to the current input
++    try:
++        user32.BringWindowToTop(handle)
++        user32.SetForegroundWindow(handle)
++    finally:
++        user32.AttachThreadInput(me, other, False)
++
++
++def to_main_screen(window: int) -> None:
++    """Move a window to the main screen, no larger than that; a maximized one stays maximized."""
++    import ctypes
++    from ctypes import wintypes
++
++    user32, room, rect = ctypes.WinDLL("user32"), wintypes.RECT(), wintypes.RECT()
++    handle, full = wintypes.HWND(window), bool(user32.IsZoomed(wintypes.HWND(window)))
++    if full:
++        user32.ShowWindow(handle, 9)  # SW_RESTORE
++    user32.SystemParametersInfoW(0x30, 0, ctypes.byref(room), 0)  # SPI_GETWORKAREA: the main screen without the taskbar
++    user32.GetWindowRect(handle, ctypes.byref(rect))
++    wide, high = min(rect.right - rect.left, room.right - room.left), min(rect.bottom - rect.top, room.bottom - room.top)
++    x, y = (room.left + room.right - wide) // 2, (room.top + room.bottom - high) // 2
++    user32.SetWindowPos(handle, None, x, y, wide, high, 0x4 | 0x10)  # SWP_NOZORDER | SWP_NOACTIVATE
++    if full:
++        user32.ShowWindow(handle, 3)  # SW_MAXIMIZE
++
++
++def front() -> int:
++    if sys.platform != "win32":
++        return 0
++    import ctypes
++    return ctypes.WinDLL("user32").GetForegroundWindow() or 0
++
++
++def bring_over(before: Iterable[int], front_before: int, seconds: float = 3.0, windows: Callable[[], dict[int, bool]] = places,
++               front: Callable[[], int] = front, move: Callable[[int], None] = to_main_screen) -> list[int]:
++    """A program just opened may come up on another screen, where the model cannot see it. Its new windows are moved,
++    and the one that opening brought to the front; every other window stays where the user has it."""
++    known, end = set(before), time.monotonic() + seconds
++    while True:
++        seen, first = windows(), front()
++        come = [w for w in seen if w not in known or (w == first != front_before)]
++        if come or time.monotonic() >= end:
++            break
++        time.sleep(0.1)
++    away = [w for w in come if not seen[w]]
++    for window in away:
++        move(window)
++    return away
+diff --git a/src/skydive_agent/agent/runtime.py b/src/skydive_agent/agent/runtime.py
+index 70adb85..fd94217 100644
+--- a/src/skydive_agent/agent/runtime.py
++++ b/src/skydive_agent/agent/runtime.py
+@@ -27,6 +27,7 @@ from ..actions.bash_tool import (
+     parse_bash_directive,
+     refused,
+     run_safe_bash,
++    starts_program,
+ )
+ from ..actions.executor import (
+     ActionExecutor,
+@@ -41,12 +42,12 @@ from ..actions.executor import (
+     normalize_device_target,
+ )
+ from ..actions.parser import LineActionParser, match_instant_clear, match_instant_partial_prep, parse_action_line
+-from ..actions.windows_seen import shown, wait_for
++from ..actions.windows_seen import bring_over, elsewhere, front, places, shown, wait_for
+ from ..audio.asr import FastASR, make_asr
+ from ..audio.vad import StreamingVAD, make_vad
+ from ..config import AppConfig
+ from ..context.history_store import HistoryStore, parse_recall_directive
+-from ..context.journal import Journal, cost, describe, tokens
++from ..context.journal import Journal, cost, describe, on_this_computer, tokens
+ from ..context.memory import SharedKVCacheMemory32K
+ from ..context.originals import Originals, office_documents
+ from ..llm.client import DualModeLLM, UnifiedDualModeLLM
+@@ -60,6 +61,7 @@ _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
+ _EARLY_PARTIAL_SAFE_VERBS = _OVERLAY_VERBS | frozenset({
+     "say", "open_app", "open_url", "move", "click", "double_click", "scroll", "wait", "noop",
+ })
++_UNDONE = "not done: the user has just said something more"
+ _FAST_OUTPUT = (
+     "Emit exactly one GUI command, or stream the full sequence of screen overlay lines followed by done, "
+     'or reply with `say "..."` + `done` (never output `noop` to a direct user request). No thinking or prose.'
+@@ -103,6 +105,7 @@ class SkyDiveRuntime:
+         self._keeping: asyncio.Task[None] | None = None
+         self._opened: dict[str, int] = {}  # documents that commands of this task have opened for the user, and how often
+         self._said = Said()
++        self._starting = asyncio.Lock()
+         self._closing = False  # the running task is over and only tells its result: it takes no more words
+         self._stopped_goal: str | None = None  # what "go on" means
+         self._asked: dict[str, Any] = {}  # which step and picture the running model call is about
+@@ -169,7 +172,7 @@ class SkyDiveRuntime:
+         if frame is None:
+             return None, None
+         pt: tuple[int, int] | None = None
+-        for r in reversed(step_results):
++        for r in reversed([r for r in step_results if r.ok]):  # what was not carried out landed nowhere
+             v = r.command.verb.lower()
+             a = r.command.args
+             if v in ("click", "double_click", "right_click", "move", "scroll") and "x" in a and "y" in a:
+@@ -313,6 +316,7 @@ class SkyDiveRuntime:
+         if self._keeping is not None:
+             await self._keeping
+         await asyncio.to_thread(keep.before, command)
++        stood, in_front = places(), front()
+         self.journal.write("files.kept", step=step, files=keep.watched, ms=round((time.perf_counter() - start) * 1000, 1))
+         try:
+             result = await run_safe_bash(command, cwd=self.history.session_dir, timeout_s=self.cfg.agent.slow_bash_timeout_s)
+@@ -324,12 +328,18 @@ class SkyDiveRuntime:
+             self.journal.write("files.changed", step=step, note=changes, originals=keep.changed)
+             # its window may still show the old contents: it may be opened anew
+             self._opened = {n: c for n, c in self._opened.items() if n in opens or n not in changes.lower()}
++        if starts_program(command) and not result.blocked:
++            await asyncio.to_thread(bring_over, stood, in_front)
+         if opens and not result.blocked and result.exit_code == 0:
+             up = await asyncio.to_thread(wait_for, opens)
+             rows = [f"{n}: on the screen now, window \"{up[n]}\"" if n in up else f"{n}: no window has come; a dialog of the program may be in the way" for n in sorted(opens)]
+             changes = "\n".join(filter(None, [changes, "[OPENED FOR THE USER]", *rows]))
+         return replace(result, changes=changes)
+ 
++    def _elsewhere(self) -> str:
++        """Windows on another screen. Their titles go to a model on this computer only."""
++        return elsewhere() if self._resolved_target() == "windows" and on_this_computer(self.cfg.llm.base_url) else ""
++
+     async def _tell_result(self, step: int, text: str, goal: str, frame: ScreenFrame | None) -> None:
+         """The last word of a task: the model's answer and which files are not as they were."""
+         text = "\n".join(t for t in (text, await asyncio.to_thread(self.originals.summary, goal)) if t)
+@@ -732,11 +742,23 @@ class SkyDiveRuntime:
+         goal = text.strip()
+         if not goal:
+             raise ValueError("empty input text")
+-        if self.takes_words:
+-            task = self._active_task
+-            done = await self._while_running(goal, source)
+-            return await asyncio.shield(task) if wait and done["status"] == "added" and task is not None else done
++        async with self._starting:  # two sentences at once must not become two tasks
++            task, done = self._active_task, await self._while_running(goal, source) if self.takes_words else None
++            if done is None:
++                task = await self._begin(goal, source)
++        if done is not None and (done["status"] == "stopped" or not wait):
++            return done
++        if not wait:
++            return {"status": "started", "goal": goal, "source": source}
++        try:
++            return await (task if done is None else asyncio.shield(task))
++        except asyncio.CancelledError:
++            if task.cancelled() and not asyncio.current_task().cancelling():
++                return {"status": "stopped", "goal": goal}  # the task was stopped, not the one who waits for it
++            raise
+ 
++    async def _begin(self, goal: str, source: str) -> asyncio.Task[Any]:
++        """Start the task of a sentence that belongs to none."""
+         if self._prefill_task is not None and not self._prefill_task.done():
+             self._prefill_task.cancel()
+             await asyncio.gather(self._prefill_task, return_exceptions=True)
+@@ -760,9 +782,7 @@ class SkyDiveRuntime:
+         self.history.log_user_input(goal, source=source)
+         await self._emit("input.accepted", source=source, text=goal)
+         self._active_task = asyncio.create_task(self._run_goal(goal, source=source))
+-        if wait:
+-            return await self._active_task
+-        return {"status": "started", "goal": goal, "source": source}
++        return self._active_task
+ 
+     async def submit_partial_speech(
+         self,
+@@ -1155,8 +1175,8 @@ class SkyDiveRuntime:
+                     if fr is None:
+                         return ""
+                     if self.cfg.agent.coord_space == "pixel":
+-                        return f"Screenshot resolution: {fr.width}x{fr.height} pixels (X in 0..{fr.width}, Y in 0..{fr.height}).\n"
+-                    return "Coordinates: normalized 0..1000.\n"
++                        return f"Screenshot resolution: {fr.width}x{fr.height} pixels (X in 0..{fr.width}, Y in 0..{fr.height}).\n{self._elsewhere()}"
++                    return f"Coordinates: normalized 0..1000.\n{self._elsewhere()}"
+ 
+                 if step == 1 and instant_clear:
+                     fast_user_text = f"[MODE: FAST_ACTION]\nUser request ({source}): {goal}"
+@@ -1368,7 +1388,7 @@ class SkyDiveRuntime:
+                             continue
+                         if len(self._said) > words_then and cmd.verb.lower() not in ("say", "noop", "done", "escalate", "wait"):
+                             # Chosen before the user's last sentence: it may be just what that corrects.
+-                            step_results.append(ActionResult(command=cmd, ok=False, error="not done: the user has just said something more"))
++                            step_results.append(ActionResult(command=cmd, ok=False, error=_UNDONE))
+                             continue
+                         if early_partial and cmd.verb.lower() not in _EARLY_PARTIAL_SAFE_VERBS:
+                             res = ActionResult(
+@@ -1597,6 +1617,8 @@ class SkyDiveRuntime:
+                     summary = "; ".join(
+                         f"{r.command.raw} -> {'OK' if r.ok else f'ERR({r.error})'}" for r in step_results
+                     )
++                    if any(r.error == _UNDONE for r in step_results):
++                        summary += ". It is still to be done, unless the user's last words change it"
+                     if marker_pt is not None:
+                         summary += f" (red crosshair marks exact landing point {marker_pt[0]}, {marker_pt[1]})"
+                     pending_fast_summary = summary
+@@ -1769,7 +1791,7 @@ class SkyDiveRuntime:
+                         post_action_frame=post_frame,
+                         history_path=str(self.history.history_path),
+                         loop_note=loop_note,
+-                        frame_warning=post_action_stale_note,
++                        frame_warning="\n".join(filter(None, [post_action_stale_note, self._elsewhere()])),
+                         history_bounds=self.history.time_bounds(),
+                         session_index=self.history.session_index(),
+                     )
+diff --git a/src/skydive_agent/api/skydive_session.py b/src/skydive_agent/api/skydive_session.py
+index 7f60d30..d7064ed 100644
+--- a/src/skydive_agent/api/skydive_session.py
++++ b/src/skydive_agent/api/skydive_session.py
+@@ -578,6 +578,7 @@ class SkydiveAppSession:
+         self._early_dispatch_tasks: set[asyncio.Task[Any]] = set()
+         self._partial_asr_task: asyncio.Task[Any] | None = None
+         self._last_partial_text: str = ""
++        self._starting = asyncio.Lock()
+         self._stopped_early = False  # the beginning of this sentence was a stop and has stopped the task
+         self._early_acted_count: int = 0
+         self._early_attempt_count: int = 0
+@@ -1004,6 +1005,10 @@ class SkydiveAppSession:
+             pass
+ 
+     async def _start_task(self, text: str, *, source: str) -> None:
++        async with self._starting:  # sentences one after the other: the second must find the task of the first
++            await self._start(text, source=source)
++
++    async def _start(self, text: str, *, source: str) -> None:
+         goal = title = text.strip()
+         if not goal:
+             return
+diff --git a/src/skydive_agent/context/journal.py b/src/skydive_agent/context/journal.py
+index 891c9b2..0bae7ff 100644
+--- a/src/skydive_agent/context/journal.py
++++ b/src/skydive_agent/context/journal.py
+@@ -119,9 +119,13 @@ def tokens(usage: dict[str, Any]) -> dict[str, int]:
+     }
+ 
+ 
++def on_this_computer(base_url: str) -> bool:
++    return re.match(r"https?://(127\.0\.0\.1|localhost|\[::1\])([:/]|$)", base_url) is not None
++
++
+ def cost(count: dict[str, int], price: dict[str, float] | None, base_url: str) -> float | None:
+     """In the currency of the price list, which is per million tokens. A model on this computer costs nothing; None: not known."""
+-    if re.match(r"https?://(127\.0\.0\.1|localhost|\[::1\])([:/]|$)", base_url):
++    if on_this_computer(base_url):
+         return 0
+     if not price:
+         return None
+diff --git a/tests/test_command_field.py b/tests/test_command_field.py
+index 1741ae3..74d35f2 100644
+--- a/tests/test_command_field.py
++++ b/tests/test_command_field.py
+@@ -91,3 +91,8 @@ def test_done_on_the_same_line_is_not_told_to_the_user():
+     assert parse_action_line('say "All 5 are in." done "counted"').args["text"] == "All 5 are in."
+     assert parse_action_line('say "He said \\"done\\" today"').args["text"] == 'He said "done" today'
+     assert ReflectionDecision(**answer("", 'say "All 5." done "x"', done=True)).next_action_plan == 'say "All 5."'
++
++
++def test_say_and_done_joined_by_and():
++    from skydive_agent.actions.parser import parse_action_line
++    assert parse_action_line('say "127 × 36 = 4,572" and done "calculated 4572"').args["text"] == "127 × 36 = 4,572"
+diff --git a/tests/test_said_meanwhile.py b/tests/test_said_meanwhile.py
+index b516fbb..7d0e19c 100644
+--- a/tests/test_said_meanwhile.py
++++ b/tests/test_said_meanwhile.py
+@@ -101,6 +101,8 @@ def test_a_click_chosen_before_the_sentence_is_not_carried_out(tmp_path):
+         return results, engine
+     results, engine = asyncio.run(go())
+     assert "click 10 10" not in results
++    told = next(t for t in engine.fast_asked if "Previous action: click 10 10" in t)
++    assert "still to be done" in told and "crosshair" not in told  # it had been told both "not done" and "landed here", and left digits out
+     assert any("不对，点取消那个按钮" in t for t in engine.asked + engine.fast_asked)
+ 
+ 
+@@ -222,3 +224,35 @@ def test_stop_when_nothing_runs_starts_nothing(tmp_path):
+     engine = Engine([answer(done=True)])
+     events = asyncio.run(spoken(tmp_path, engine, (None, "停。"), ("等一下", "等一下")))
+     assert not engine.fast_asked and "task.started" not in [k for k, _ in events]
++
++
++def test_two_sentences_while_a_finished_task_still_talks_become_one_task(tmp_path):
++    """Both found the room free and started: two tasks used the mouse at once and only the second could be stopped."""
++    async def go():
++        engine = Engine([answer(done=True), answer("", SLOW), answer(done=True)])
++        rt, events = start(tmp_path, engine), []
++        rt.on_event(lambda e: events.append((e.type, e.data.get("text") or e.data.get("goal"))))
++        first = asyncio.create_task(rt.submit_text("整理账单"))
++        while not rt._closing:
++            await asyncio.sleep(0)
++        said = await asyncio.gather(rt.submit_text("再开计算器", wait=False), rt.submit_text("放右边", wait=False))
++        await first
++        await rt.submit_text("停")
++        await rt.aclose()
++        return said, events
++    said, events = asyncio.run(go())
++    assert [s["status"] for s in said] == ["started", "added"]
++    assert [x for k, x in events if k == "task.started"] == ["整理账单", "再开计算器"] and ("input.added", "放右边") in events
++
++
++def test_who_waits_for_a_task_that_is_stopped_gets_an_answer(tmp_path):
++    async def go():
++        rt = start(tmp_path, Engine([answer("", SLOW)]))
++        waiting = asyncio.create_task(rt.submit_text("整理账单"))
++        await asyncio.sleep(0.4)
++        added = asyncio.create_task(rt.submit_text("只要三月的"))
++        await asyncio.sleep(0.1)
++        await rt.stop_current()
++        await rt.aclose()
++        return await asyncio.gather(waiting, added)
++    assert [r["status"] for r in asyncio.run(go())] == ["stopped", "stopped"]
+diff --git a/tests/test_show_once.py b/tests/test_show_once.py
+index 84773af..b8e2d92 100644
+--- a/tests/test_show_once.py
++++ b/tests/test_show_once.py
+@@ -1,7 +1,10 @@
+ """A result is opened for the user at most once, and no command fetches windows to the front."""
++import time
++
+ import pytest
+ 
+-from skydive_agent.actions.bash_tool import check_bash_safety, opened_files
++from skydive_agent.actions.bash_tool import check_bash_safety, opened_files, starts_program
++from skydive_agent.actions.windows_seen import Window, bring_over, elsewhere, named
+ from tests_command import answer, run
+ 
+ 
+@@ -68,3 +71,61 @@ def test_a_window_is_recognized_by_the_name_of_its_file(monkeypatch):
+     from skydive_agent.actions import windows_seen
+     monkeypatch.setattr(windows_seen, "titles", lambda: ["Inbox", "Plan 2 - Word", "agreement.docx  -  Word"])
+     assert windows_seen.shown({"plan 2.docx", "agreement.docx", "x.docx"}) == {"plan 2.docx": "Plan 2 - Word", "agreement.docx": "agreement.docx  -  Word"}
++
++
++class Screens:
++    """Windows by number: True when the window is on the main screen."""
++
++    def __init__(self, *states, front=(1,)):
++        self.states, self.fronts, self.moved = list(states), list(front), []
++
++    def windows(self):
++        return self.states.pop(0) if len(self.states) > 1 else self.states[0]
++
++    def front(self):
++        return self.fronts.pop(0) if len(self.fronts) > 1 else self.fronts[0]
++
++    def brought(self, known, seconds):
++        start = time.monotonic()
++        return bring_over(known, 1, seconds, self.windows, self.front, self.moved.append), time.monotonic() - start
++
++
++def test_a_new_window_on_the_side_screen_is_brought_to_the_main_one():
++    """Calculator was started three times: each window opened on the screen the model does not see."""
++    screens = Screens({1: True, 2: False}, {1: True, 2: False, 3: False}, front=(1, 3))
++    assert screens.brought({1, 2}, 1)[0] == [3] and screens.moved == [3]
++
++
++def test_a_window_on_the_side_that_opening_brought_to_the_front_comes_over():
++    screens = Screens({1: True, 2: False, 4: False}, front=(1, 2))
++    assert screens.brought({1, 2, 4}, 1)[0] == [2]
++
++
++def test_windows_that_were_there_stay_where_they_are():
++    screens = Screens({1: True, 2: False})
++    assert screens.brought({1, 2}, 0.3)[0] == [] and not screens.moved
++
++
++def test_a_new_window_on_the_main_screen_is_left_alone_and_not_waited_for():
++    moved, took = Screens({1: True, 2: True}).brought({1}, 5)
++    assert moved == [] and took < 1
++
++
++SIDE = [Window(1, "contract.docx - Word", True), Window(2, "receipt.png - Paint", False), Window(3, 'He said "x" - Notepad', False)]
++
++
++def test_the_model_is_told_what_is_open_on_the_other_screen():
++    """Paint with the picture stood on the side screen: the model read the picture as letters printed by a script, 116 s."""
++    note = elsewhere(lambda: SIDE)
++    assert '"receipt.png - Paint"' in note and "contract.docx" not in note and "open_app" in note
++    assert elsewhere(lambda: SIDE[:1]) == "" and "and 12 more" in elsewhere(lambda: SIDE[1:2] * 20)
++
++
++def test_an_open_window_is_found_by_its_whole_title_only():
++    assert named("Receipt.png - Paint", lambda: SIDE).number == 2
++    assert named("Paint", lambda: SIDE) is None and named("Word", lambda: SIDE) is None
++
++
++@pytest.mark.parametrize(("command", "starts"), [("start calc.exe", True), ("start mspaint \"C:\\x\\a.png\"", True), ("powershell -c \"Start-Process notepad\"", True), ("npm start", False), ("dir", False)])
++def test_commands_after_which_a_window_is_awaited(command, starts):
++    assert starts_program(command) is starts

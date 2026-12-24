@@ -1,0 +1,86 @@
+diff --git a/src/skydive_agent/actions/bash_tool.py b/src/skydive_agent/actions/bash_tool.py
+index 6508edc..e75b138 100644
+--- a/src/skydive_agent/actions/bash_tool.py
++++ b/src/skydive_agent/actions/bash_tool.py
+@@ -346,6 +346,37 @@ async def _end(proc: asyncio.subprocess.Process) -> None:
+         print(f"[COMMAND] could not be ended: {type(e).__name__}: {e}", flush=True)
+ 
+ 
++_TAIL_S = 0.4  # after a command has ended, for the rest of its output
++
++
++async def _until_ended(proc: asyncio.subprocess.Process, given: bytes | None) -> tuple[bytes, bytes]:
++    """The output of a command until it ends. A program it has started may hold the pipes for hours: that is not waited for."""
++    kept: tuple[bytearray, bytearray] = bytearray(), bytearray()
++
++    async def read(stream: asyncio.StreamReader, into: bytearray) -> None:
++        while piece := await stream.read(65536):
++            into.extend(piece)
++
++    readers = [asyncio.create_task(read(s, k)) for s, k in zip((proc.stdout, proc.stderr), kept, strict=True)]
++    try:
++        if given is not None:
++            try:
++                proc.stdin.write(given)
++                await proc.stdin.drain()
++            except (BrokenPipeError, ConnectionResetError):
++                pass  # it ended without reading all of it; its output says why
++            proc.stdin.close()
++        while proc.returncode is None:
++            await asyncio.wait(readers, timeout=0.02)
++            if all(r.done() for r in readers):
++                await proc.wait()
++        await asyncio.wait(readers, timeout=_TAIL_S)
++    finally:
++        for r in readers:
++            r.cancel()
++    return bytes(kept[0]), bytes(kept[1])
++
++
+ async def run_safe_bash(
+     command: str,
+     *,
+@@ -370,7 +401,7 @@ async def run_safe_bash(
+     )
+     try:
+         given = None if script is None else script.encode("utf-8")
+-        raw_out, raw_err = await asyncio.wait_for(proc.communicate(given), timeout=max(1.0, timeout_s))
++        raw_out, raw_err = await asyncio.wait_for(_until_ended(proc, given), timeout=max(1.0, timeout_s))
+         elapsed = (time.perf_counter() - t0) * 1000.0
+         # Kept whole for the log; `format_text` cuts what the model gets.
+         out = decode_process_output(raw_out)[:_LOG_CHARS]
+diff --git a/tests/test_commands_first.py b/tests/test_commands_first.py
+index 52159b2..5ec356e 100644
+--- a/tests/test_commands_first.py
++++ b/tests/test_commands_first.py
+@@ -1,5 +1,6 @@
+ """On Windows the model works by command where it can, and can write a script of several lines."""
+ import asyncio
++import sys
+ 
+ import pytest
+ 
+@@ -46,3 +47,23 @@ def test_what_a_script_does_is_checked_too(tmp_path):
+     ('cmd /c "C:\\my tools\\x.exe" "a b"', '"C:\\my tools\\x.exe" "a b"'), ('cmd.exe /c "type "C:\\my files\\a.txt""', 'type "C:\\my files\\a.txt"')])
+ def test_quotes_around_the_whole_command_go_with_the_wrapper(written, run):
+     assert normalize_bash_command(written, platform="win32") == run
++
++
++@pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
++def test_a_program_that_a_command_starts_is_not_waited_for_and_stays_open(tmp_path):
++    """`start mspaint a.png` was waited for until the time was up, and Paint was ended with it."""
++    late = tmp_path / "late.txt"
++    program = tmp_path / "program.py"
++    program.write_text(f"import time\ntime.sleep(2)\nopen(r'{late}', 'w').write('still here')", encoding="utf-8")
++
++    async def go():
++        result = await run_safe_bash(f'echo before && start /b "" "{sys.executable}" "{program}"', cwd=tmp_path, timeout_s=8)
++        await asyncio.sleep(3)
++        return result
++    result = asyncio.run(go())
++    assert result.exit_code == 0 and "before" in result.stdout and result.elapsed_ms < 1800 and late.exists()
++
++
++def test_all_that_a_command_prints_arrives(tmp_path):
++    result = asyncio.run(run_safe_bash("python - <<'EOF'\nimport sys\nprint('x' * 300000)\nprint('last')\nprint('wrong', file=sys.stderr)\nEOF", cwd=tmp_path))
++    assert result.stdout.rstrip().endswith("last") and len(result.stdout) > 20000 and "wrong" in result.stderr

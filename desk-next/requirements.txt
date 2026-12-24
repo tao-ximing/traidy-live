@@ -1,0 +1,6 @@
+PyYAML>=6
+requests>=2.32
+pytest>=8
+pywin32; sys_platform == 'win32'
+Pillow
+psutil>=5.9

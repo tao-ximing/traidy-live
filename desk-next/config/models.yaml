@@ -1,0 +1,7 @@
+uses:
+  h4: holo-3.1-4b
+  h9: holo-3.1-9b
+  h35: holo-3.1-35b-a3b
+  q4: qwen4-35b-a3b-basalt-nvfp4
+  ears: confucius4-r2t2-q4_k_m-gguf
+  mouth: kokoro-multi-lang-v1_1

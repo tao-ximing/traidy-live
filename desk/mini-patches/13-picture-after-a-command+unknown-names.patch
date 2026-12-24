@@ -1,0 +1,245 @@
+diff --git a/src/skydive_agent/actions/bash_tool.py b/src/skydive_agent/actions/bash_tool.py
+index e75b138..854ab7a 100644
+--- a/src/skydive_agent/actions/bash_tool.py
++++ b/src/skydive_agent/actions/bash_tool.py
+@@ -256,6 +256,7 @@ class BashExecResult:
+     blocked: bool = False
+     block_reason: str = ""
+     changes: str = ""  # which files it changed, from context/originals.py
++    showed: bool = False  # it brought a window to the screen: the next check gets a picture
+ 
+     def format_text(self, max_chars: int = 6000) -> str:
+         if self.blocked:
+diff --git a/src/skydive_agent/actions/windows_executor.py b/src/skydive_agent/actions/windows_executor.py
+index de0af8f..ae57091 100644
+--- a/src/skydive_agent/actions/windows_executor.py
++++ b/src/skydive_agent/actions/windows_executor.py
+@@ -1167,18 +1167,10 @@ class WindowsExecutor:
+         if target:
+             os.startfile(target)  # type: ignore[attr-defined]
+         else:
+-            proc = await asyncio.create_subprocess_exec(
+-                "cmd.exe",
+-                "/c",
+-                "start",
+-                "",
+-                mapped,
+-                stdout=asyncio.subprocess.PIPE,
+-                stderr=asyncio.subprocess.PIPE,
+-            )
+-            rc = await proc.wait()
+-            if rc != 0:
+-                raise RuntimeError(f"Failed to open Windows application {raw_name!r}")
++            try:
++                os.startfile(mapped)  # type: ignore[attr-defined]  # finds what `start` finds, but puts up no dialog for a wrong name
++            except OSError as e:
++                raise RuntimeError(f"no program, file or open window is called {raw_name!r}") from e
+         if self.app_open_wait_ms > 0:
+             await asyncio.sleep(self.app_open_wait_ms / 1000.0)
+ 
+diff --git a/src/skydive_agent/actions/windows_seen.py b/src/skydive_agent/actions/windows_seen.py
+index 13be00f..b0a6a2f 100644
+--- a/src/skydive_agent/actions/windows_seen.py
++++ b/src/skydive_agent/actions/windows_seen.py
+@@ -99,6 +99,12 @@ def elsewhere(windows: Callable[[], list[Window]] = open_windows) -> str:
+     return f"Open on the user's other screen, not in the picture: {names}. `open_app` with exactly such a title brings that window here.\n"
+ 
+ 
++def open_now(windows: Callable[[], list[Window]] = open_windows) -> str:
++    """What `open_app` can be given besides programs, for a model that has asked for a name nothing has."""
++    names = [json.dumps(w.title[:90], ensure_ascii=False) for w in windows()[:_NAMED]]
++    return f"Open windows: {', '.join(names)}" if names else "No window is open"
++
++
+ def named(title: str, windows: Callable[[], list[Window]] = open_windows) -> Window | None:
+     return next((w for w in windows() if w.title.casefold() == _plain(title).casefold()), None)
+ 
+diff --git a/src/skydive_agent/agent/reflector.py b/src/skydive_agent/agent/reflector.py
+index 7958f4e..dd4d68d 100644
+--- a/src/skydive_agent/agent/reflector.py
++++ b/src/skydive_agent/agent/reflector.py
+@@ -175,14 +175,17 @@ class PostActionReflector:
+         memory: SharedKVCacheMemory32K,
+         bash_result: BashExecResult,
+         tool_index: int = 1,
++        frame: ScreenFrame | None = None,
+     ) -> ReflectionReport:
+         """Feed slow-model bash stdout/stderr/exit_code back into the shared append-only memory."""
++        seen = f"The screen after it is attached ({frame.width}x{frame.height} px).\n" if frame is not None else ""
+         bash_prompt = (
+             f"[MODE: LOW_THINK_REFLECT]\n"
+             f"Timestamp: {format_ts()}\n"
+             f"Goal: {goal}\n"
+             f"[BASH TOOL RESULT]\n"
+             f"{bash_result.format_text()}\n"
++            f"{seen}"
+             "Use the command result above to decide whether the goal is now complete, give the next `command` or `recall_history ...`, "
+             "or provide the next concrete action plan (including `say \"...\"` if the user needs the result shown on screen). "
+             "Return strict JSON with exact keys: task_completed, should_continue, next_action_plan, command."
+@@ -190,7 +193,7 @@ class PostActionReflector:
+         return await self._run_reflect_turn(
+             prompt=bash_prompt,
+             memory=memory,
+-            frame=None,
++            frame=frame,
+             extra_frames=None,
+             tag_prefix=f"reflect_bash_{tool_index}_step_{step}",
+         )
+diff --git a/src/skydive_agent/agent/runtime.py b/src/skydive_agent/agent/runtime.py
+index fd94217..56eb339 100644
+--- a/src/skydive_agent/agent/runtime.py
++++ b/src/skydive_agent/agent/runtime.py
+@@ -42,7 +42,7 @@ from ..actions.executor import (
+     normalize_device_target,
+ )
+ from ..actions.parser import LineActionParser, match_instant_clear, match_instant_partial_prep, parse_action_line
+-from ..actions.windows_seen import bring_over, elsewhere, front, places, shown, wait_for
++from ..actions.windows_seen import bring_over, elsewhere, front, open_now, places, shown, wait_for
+ from ..audio.asr import FastASR, make_asr
+ from ..audio.vad import StreamingVAD, make_vad
+ from ..config import AppConfig
+@@ -328,17 +328,36 @@ class SkyDiveRuntime:
+             self.journal.write("files.changed", step=step, note=changes, originals=keep.changed)
+             # its window may still show the old contents: it may be opened anew
+             self._opened = {n: c for n, c in self._opened.items() if n in opens or n not in changes.lower()}
++        ran = not result.blocked and result.exit_code == 0
++        showed = ran and not opens and starts_program(command)
+         if starts_program(command) and not result.blocked:
+             await asyncio.to_thread(bring_over, stood, in_front)
+-        if opens and not result.blocked and result.exit_code == 0:
++        if opens and ran:
+             up = await asyncio.to_thread(wait_for, opens)
++            showed = bool(up)
+             rows = [f"{n}: on the screen now, window \"{up[n]}\"" if n in up else f"{n}: no window has come; a dialog of the program may be in the way" for n in sorted(opens)]
+             changes = "\n".join(filter(None, [changes, "[OPENED FOR THE USER]", *rows]))
+-        return replace(result, changes=changes)
++        return replace(result, changes=changes, showed=showed)
++
++    async def _picture_of(self, result: BashExecResult, step: int) -> ScreenFrame | None:
++        """The screen after a command that brought a window to it. Without it the model hears of the window and cannot see it."""
++        if not result.showed:
++            return None
++        await asyncio.sleep(self.cfg.agent.post_action_settle_ms / 1000.0)
++        frame, fresh = await self._capture_post_action_frame(f"after_command_{step}", fresh_after=time.time())
++        return frame if fresh else None
++
++    def _with_open_windows(self, result: ActionResult) -> ActionResult:
++        if result.ok or result.command.verb != "open_app" or not self._may_name_windows():
++            return result
++        return replace(result, error=f"{result.error}. {open_now()}")
++
++    def _may_name_windows(self) -> bool:
++        return self._resolved_target() == "windows" and on_this_computer(self.cfg.llm.base_url)
+ 
+     def _elsewhere(self) -> str:
+         """Windows on another screen. Their titles go to a model on this computer only."""
+-        return elsewhere() if self._resolved_target() == "windows" and on_this_computer(self.cfg.llm.base_url) else ""
++        return elsewhere() if self._may_name_windows() else ""
+ 
+     async def _tell_result(self, step: int, text: str, goal: str, frame: ScreenFrame | None) -> None:
+         """The last word of a task: the model's answer and which files are not as they were."""
+@@ -1433,7 +1452,7 @@ class SkyDiveRuntime:
+                                 elapsed_ms=(time.perf_counter() - t_w0) * 1000.0,
+                             )
+                         else:
+-                            res = await self.executor.execute(cmd, self._latest_frame)
++                            res = self._with_open_windows(await self.executor.execute(cmd, self._latest_frame))
+                         step_results.append(res)
+                         await self._emit("action.result", step=step, **res.to_dict())
+                         if cmd.verb == "say" and str(cmd.args.get("text", "")).strip():
+@@ -1884,6 +1903,7 @@ class SkyDiveRuntime:
+                                 memory=self.memory,
+                                 bash_result=bash_res,
+                                 tool_index=tool_rounds,
++                                frame=await self._picture_of(bash_res, step),
+                             )
+                         if report.evicted_before_call:
+                             st = self.memory.stats()
+diff --git a/tests/test_show_once.py b/tests/test_show_once.py
+index b8e2d92..9d004c4 100644
+--- a/tests/test_show_once.py
++++ b/tests/test_show_once.py
+@@ -40,6 +40,7 @@ def opened(monkeypatch):
+     monkeypatch.setattr("skydive_agent.agent.runtime.run_safe_bash", pretend)
+     monkeypatch.setattr("skydive_agent.agent.runtime.shown", seen)
+     monkeypatch.setattr("skydive_agent.agent.runtime.wait_for", seen)
++    monkeypatch.setattr("skydive_agent.agent.runtime.bring_over", lambda *_: [])  # it would wait for a real window
+     return ran, up
+ 
+ 
+@@ -53,6 +54,35 @@ def test_a_file_that_is_on_the_screen_is_not_opened_again(tmp_path, opened):
+     assert len(ran) == 1 and "on the screen now" in asked[1] and "already open on the screen" in asked[2]
+ 
+ 
++@pytest.fixture
++def camera(monkeypatch):
++    """Every picture that is taken after a step, by its label."""
++    import base64
++
++    from skydive_agent.agent.runtime import SkyDiveRuntime
++    from skydive_agent.types import ScreenFrame
++    taken = []
++
++    async def capture(self, label, *, fresh_after):
++        taken.append(label)
++        return ScreenFrame(seq=len(taken), ts=fresh_after + 1, width=8, height=8, jpeg_bytes=base64.b64decode("/9j/4AAQSkZJRg==")), True
++    monkeypatch.setattr(SkyDiveRuntime, "_capture_post_action_frame", capture)
++    return taken
++
++
++def test_the_check_after_a_command_that_opened_a_window_sees_the_screen(tmp_path, opened, camera):
++    """It was told "on the screen now" without a picture, and printed the image as letters to read it."""
++    _, up = opened
++    up.add("a.docx")
++    _, _, asked = run(tmp_path, answer("look", "dir"), OPEN[0], OPEN[3])
++    assert "image_url" not in asked[1] and "image_url" in asked[2] and "8x8 px" in asked[2] and len(camera) == 1
++
++
++def test_no_picture_is_taken_when_no_window_has_come(tmp_path, opened, camera):
++    _, _, asked = run(tmp_path, OPEN[0], OPEN[3])
++    assert "no window has come" in asked[1] and "image_url" not in asked[1] and not camera
++
++
+ def test_a_file_that_was_changed_meanwhile_may_be_opened_again(tmp_path, opened, monkeypatch):
+     ran, up = opened
+     up.add("a.docx")
+@@ -126,6 +156,39 @@ def test_an_open_window_is_found_by_its_whole_title_only():
+     assert named("Paint", lambda: SIDE) is None and named("Word", lambda: SIDE) is None
+ 
+ 
++@pytest.mark.parametrize("name", ["_preview.png", "no such program"])
++def test_a_name_that_nothing_has_is_told_at_once(monkeypatch, name):
++    """`cmd /c start` put up a dialog "Windows cannot find ..." and waited 45 s for somebody to click it."""
++    import asyncio
++
++    from skydive_agent.actions import windows_executor as we
++    from skydive_agent.actions.parser import parse_action_line
++
++    def not_found(path):
++        raise FileNotFoundError(2, "not found", path)
++    monkeypatch.setattr("os.startfile", not_found, raising=False)
++    monkeypatch.setattr(we, "named", lambda name: None)
++    monkeypatch.setattr(we, "_find_windows_shortcut", lambda name: None)
++    start = time.monotonic()
++    result = asyncio.run(we.WindowsExecutor(app_open_wait_ms=0).execute(parse_action_line(f'open_app "{name}"'), None))
++    assert not result.ok and name in result.error and time.monotonic() - start < 2
++
++
++@pytest.mark.parametrize(("url", "named_"), [("http://127.0.0.1:8080/v1", True), ("https://api.example.com/v1", False)])
++def test_what_is_open_is_told_to_a_model_on_this_computer_only(tmp_path, monkeypatch, url, named_):
++    from skydive_agent.actions.parser import parse_action_line
++    from skydive_agent.agent import runtime as rt
++    from skydive_agent.config import AppConfig
++    from skydive_agent.types import ActionResult
++    monkeypatch.setattr(rt, "open_now", lambda: 'Open windows: "contract.docx - Word"')
++    cfg = AppConfig()
++    cfg.context.runs_dir, cfg.llm.base_url = str(tmp_path), url
++    session = rt.SkyDiveRuntime(cfg)
++    monkeypatch.setattr(session, "_resolved_target", lambda: "windows")
++    failed = ActionResult(command=parse_action_line('open_app "x"'), ok=False, error="nothing is called x")
++    assert ("contract.docx" in session._with_open_windows(failed).error) is named_
++
++
+ @pytest.mark.parametrize(("command", "starts"), [("start calc.exe", True), ("start mspaint \"C:\\x\\a.png\"", True), ("powershell -c \"Start-Process notepad\"", True), ("npm start", False), ("dir", False)])
+ def test_commands_after_which_a_window_is_awaited(command, starts):
+     assert starts_program(command) is starts

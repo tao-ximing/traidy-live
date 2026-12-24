@@ -1,0 +1,5 @@
+# Harness (brain_step.py and friends). comtypes is vendored in vendor/.
+requests
+pillow
+pyyaml
+json-repair

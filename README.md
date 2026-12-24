@@ -1,57 +1,62 @@
-# Traidy Live
+# traidy-live
 
-A live desktop agent prototype for Traidy, built on [Opensky](https://github.com/saadkamal/opensky) 0.9.1 (MIT). Press Live, say or type a task, and it opens apps, clicks and types with a visible pointer while Gemini Live watches the screen. It asks before sensitive actions, stops the moment you type, press **Stop** or **Esc**, and writes every action to an append-only, hash-chained log.
+用语音指挥 Windows 电脑：说一句话，它用命令、鼠标和键盘把事情做完。听、想、做都在本机，屏幕和声音不出这台电脑。
 
-**Where it stands:** on Windows it completes simple tasks; multi-step tasks mostly fail. In the recorded round, typed tasks passed 2 of 7 (2 more partly done) and spoken tasks 1 of 7. Mac was not tested.
+现在的主线是 `desk-next/mini_voice.cmd`：以 [MiniSkydive](https://github.com/MiG-NJU/MiniSkydive) 为底子，换成本地的 Qwen4 和我们自己的听写。文件、文档、表格、幻灯片和代码先用命令做，只有屏幕才能做的事才动鼠标键盘。
 
-## Start it
+| 目录 | 是什么 |
+|---|---|
+| `desk-next` | 主线：语音启动、本地模型、边界检查、五十道难题的评测 |
+| `mini` | 我们改过的 MiniSkydive（上游 `71742ef`，Apache 2.0），改动见 `mini/CHANGES.md` |
+| `desk` | 设计文档；`mini-patches` 是 `mini` 的改动，一处一个补丁，按顺序 |
+| `desk-agent` | 旧的云端大脑路线，已封存；保护名单、接管检测、测试 Edge、面板仍被 `desk-next` 使用 |
 
-```powershell
-git clone https://github.com/tao-ximing/traidy-live; cd traidy-live; npm ci --ignore-scripts
-npm start
+下面这些只在本机，不在仓库里：
+
+| 目录 | 是什么 | 怎么来 |
+|---|---|---|
+| `miniskydive-latest` | MiniSkydive 原样，`mini` 借用它的 Python 环境 | 见“从头装” |
+| `miniskydive` | 12-19 版加我们的改动，旧语音外壳和评测用 | 上游 `bb66330` 加 `desk/miniskydive-old.patch` |
+| `bench` | 评测时生成的题目文件，和给 AI 单独用的 Python（`_sky_py`） | 见“从头装” |
+| 各目录的 `runtime` | 运行记录，里面有整屏截图和录音 | 运行时生成 |
+
+## 启动
+
+- **语音操作电脑**：双击 `desk-next/mini_voice.cmd`。说“停”或“等一下”就停，说“继续”接着做，按 Esc 也停；关掉小条就全部结束。
+- 旧的精简外壳：双击 `desk-next/live_desktop.cmd`
+- MiniSkydive 加 DeepSeek（**整个屏幕会发给 DeepSeek**）：在 Git Bash 里运行 `desk-next/sky_app.sh`，需要 `DEEPSEEK_API_KEY`
+
+它能点你的浏览器和 Steam。聊天、邮件、笔记和终端里不点也不打字；命令只按字面检查，**不是隔离**，挡不住所有写法。
+
+## 从头装
+
+只在一台机器上用过（Windows 11、NVIDIA 显卡、31 GB 内存），换一台没有试过。需要 Anaconda 的 Python、Python 3.13、Git、Basalt 0.7.3 引擎和 `llama-server`（启动方式在 `desk-next/run.py`）。在 Git Bash 里：
+
+```bash
+git clone https://github.com/tao-ximing/traidy-live && cd traidy-live
+git clone https://github.com/MiG-NJU/MiniSkydive miniskydive-latest && git -C miniskydive-latest checkout 71742ef
+py -3.13 -m venv miniskydive-latest/.venv && miniskydive-latest/.venv/Scripts/python -m pip install -e "miniskydive-latest[dev]"
+py -3.13 -m venv bench/_sky_py && bench/_sky_py/Scripts/python -m pip install python-docx openpyxl python-pptx pypdf pillow pywin32 xlsxwriter
+~/anaconda3/python -m pip install -r desk-next/requirements.txt
 ```
 
-The same two commands work on Mac. Set `GEMINI_API_KEY` first (see [settings.example.env](settings.example.env)) or paste the key in Settings. Prerequisites, permissions for each platform and the tested versions: **[Quick start](report/quick-start.md)**.
+模型不在仓库里。`desk-next/config/models.yaml` 写用哪些，名字到文件的对照在 `~/work/models/registry.yaml`（用 `MODEL_STORE` 换位置）。引擎的位置可以用 `BASALT_DIR` 和 `LLAMA_SERVER` 指定。
 
-## The report
+## 先看哪份文档
 
-| Deliverable                                  | Markdown                                                                                           | PDF                               |
-| -------------------------------------------- | -------------------------------------------------------------------------------------------------- | --------------------------------- |
-| Comparison and recommendation (≤2 pages)     | [comparison.md](report/comparison.md)                                                              | [PDF](report/pdf/comparison.pdf)  |
-| Safety requirements (1 page)                 | [safety.md](report/safety.md)                                                                      | [PDF](report/pdf/safety.pdf)      |
-| Quick start, Mac and Windows                 | [quick-start.md](report/quick-start.md)                                                            | [PDF](report/pdf/quick-start.pdf) |
-| What we didn't check or couldn't solve       | [not-checked.md](report/not-checked.md)                                                            | [PDF](report/pdf/not-checked.pdf) |
-| Where Traidy's Live and Stop buttons connect | [traidy-hook.md](report/traidy-hook.md), and search `app/main.js` for `TRAIDY`                     |                                   |
-| Recording (≤3 minutes)                       | [Google Drive](https://drive.google.com/file/d/1bGl5jf5oRoCniAoVZcpQCZyL2dAPyYbC/view?usp=sharing) |                                   |
+- 现在怎么运作：`desk-next/ARCHITECTURE.md`
+- 试过什么、错在哪：`desk-next/踩坑记录.md`，动手改之前先看
+- 每次改动：`desk-next/CHANGELOG.md`
+- 语音是怎么设计的：`desk/语音方案.md`
 
-Appendices: [full test report](report/appendix/test-report.md) · [what we changed and why](report/appendix/changes.md) · [Skydive vs. Gemini Live, and whether it can be replicated](report/appendix/skydive-vs-gemini.md)
+## 以前的版本
 
-## Results in one table
+- 这个仓库原来放的是 Traidy Live 原型和报告（基于 Opensky），整份在 [`4a7f058`](https://github.com/tao-ximing/traidy-live/tree/4a7f058)。
+- 2026-12-24 清理前的代码，在本机 `desk-next`、`desk-agent`、`miniskydive` 三个仓库里都打了标签 `before-cleanup-2026-12-24`。
+- 参考过、已移走的项目：[freefall](https://github.com/walidboulanouar/freefall) `67d3757`、[opendive](https://github.com/BOT-HARI-01/opendive) `26b1948`、[openskydive](https://github.com/wr-web/openskydive) `2fc5d9d`。
 
-| Task                                    | Typed                   | Spoken                                      |
-| --------------------------------------- | ----------------------- | ------------------------------------------- |
-| T1 Notepad, three lines                 | Pass                    | Fail (line breaks lost)                     |
-| T2 Calculator 128 × 37 into Notepad     | Partial                 | Fail (garbage typed, model claimed success) |
-| T3 Word, title in bold                  | Partial                 | Not run                                     |
-| T4 Excel table and sum                  | Fail                    | Fail (model claimed success)                |
-| T5 File Explorer, new folder and rename | Fail                    | Fail                                        |
-| T6 Read the display scale               | Pass                    | Pass                                        |
-| T7 Change of mind halfway               | Fail (line breaks lost) | Fail (model claimed success)                |
+## 别人的代码
 
-Judged from the final screen in the recording, not from what the model said. Details and evidence: [test report](report/appendix/test-report.md).
-
-## Recommendation
-
-1. **If this feature is not urgent, pause** and adopt OpenAI's Windows Skydive or a mature open-source project when it arrives.
-2. **If only a few specific apps need driving, use a CLI, an API or MCP** instead of looking at the screen and clicking.
-3. **If general screen control is needed now, build our own:** reuse Opensky's safety layer and change how the model runs inference, so frames and speech stream in while it generates actions, as Skydive does, instead of "act, wait for a screenshot, think". That fixes speed and the stale view. The harness blocking correct actions, a screen too small to read and unverified "done" still need their own fixes.
-
-Reasons: [comparison and recommendation](report/comparison.md).
-
-## What we changed in Opensky
-
-Sixteen changes, each with a regression test (781 tests pass with `npm run check`): an append-only action log, opening any Start-menu app, handing new dialogs back to the model, sending each new screen as its own turn, fewer false "target changed" pauses, refused steps handed back instead of ending the task, reworked local speech segmentation, the approval prompt kept on top, Live and Stop hooks marked, and more. [Full list](report/appendix/changes.md).
-
-## Licence
-
-MIT, as Opensky. See [LICENSE](LICENSE). Opensky's original README is kept as [OPENSKY-README.md](OPENSKY-README.md).
+- `mini`：MiniSkydive，Apache 2.0，见 `mini/LICENSE`。
+- `desk-agent/input_guard.py` 移植自 [Opensky](https://github.com/saadkamal/opensky)，MIT，见 `desk-agent/LICENSE-opensky`。
+- `desk-agent/vendor/comtypes`：MIT，许可证在旁边的 `dist-info` 里。

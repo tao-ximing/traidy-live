@@ -1,0 +1,30 @@
+(K => { const { Game, T, B } = K;
+const P = { Widget: [2, 0, 9, '#8ec5ff'], Gadget: [1, 2, 14, '#ffd27a'], Gizmo: [0, 4, 20, '#c6a3ff'] };
+class Factory extends Game {
+  constructor(s) { super(s); this.name = 'Small factory'; this.len = 270;
+    this.rules = ['Run a factory for four and a half minutes and end with at least $1500. You start with $500.', 'Steel and Chips are bought in packs of 5; prices move every few seconds.', 'Click a product under a line to make it there, again and again, until you choose another product or Idle.', 'Widget: 2 steel, 9 s.   Gadget: 1 steel + 2 chips, 14 s.   Gizmo: 4 chips, 20 s.   A line without material waits.', 'Orders need several pieces of one product before their time is up. Click Ship when there is enough in stock.', 'A late order costs a $60 fine. A broken line does nothing until you click Repair ($40). Running lines cost $1 per second in all.'];
+    this.cash = 500; this.mat = [6, 6]; this.price = [30, 45]; this.stock = { Widget: 0, Gadget: 0, Gizmo: 0 }; this.lines = [0, 1, 2].map(() => ({ p: null, t: 0, on: false, bad: false })); this.orders = []; this.n = 0; this.next = 0; this.np = 6; this.fail = 35; this.shipped = this.late = 0 }
+  get total() { return this.cash }
+  tick(dt) { if (this.t >= this.next && this.t < this.len - 50) { const p = this.pick(Object.keys(P)), q = this.int(2, 4), v = { Widget: 62, Gadget: 95, Gizmo: 128 }[p]; if (this.orders.length < 5) this.orders.push({ id: ++this.n, p, q, pay: q * v + this.int(0, 6) * 10, left: 55 + q * 8 }); this.next = this.t + 15 + this.rnd() * 5 }
+    if (this.t >= this.np) { this.price = [this.int(4, 9) * 5, this.int(6, 13) * 5]; this.np = this.t + 9 }
+    if (this.t >= this.fail) { const l = this.pick(this.lines); if (l.p) l.bad = true; this.fail = this.t + 38 + this.rnd() * 15 }
+    for (const l of this.lines) { if (l.bad || !l.p) continue; const [a, b, s] = P[l.p]; if (!l.on) { if (this.mat[0] >= a && this.mat[1] >= b) { this.mat[0] -= a; this.mat[1] -= b; l.on = true; l.t = 0 } else continue } this.cash -= dt / 3; l.t += dt; if (l.t >= s) { l.on = false; this.stock[l.p]++ } }
+    this.orders = this.orders.filter(o => { o.left -= dt; if (o.left <= 0) { this.cash -= 60; this.late++; this.note('late ' + o.id) } return o.left > 0 }); this.score = this.cash;
+    if (this.cash < 0) return this.end(false, 'bankrupt'); if (this.t >= this.len) this.end(this.cash >= 1500, `$${Math.round(this.cash)}, shipped ${this.shipped}, late ${this.late}`) }
+  buy(i) { if (this.cash >= this.price[i]) { this.cash -= this.price[i]; this.mat[i] += 5 } }
+  set(i, p) { const l = this.lines[i]; if (l.p === p) return; if (l.on) { const [a, b] = P[l.p]; this.mat[0] += a; this.mat[1] += b } l.p = p; l.on = false; l.t = 0 }
+  ship(id) { const o = this.orders.find(o => o.id == id); if (o && this.stock[o.p] >= o.q) { this.stock[o.p] -= o.q; this.cash += o.pay; this.shipped++; this.orders = this.orders.filter(x => x != o); this.note('shipped ' + id) } }
+  view() { const r = [T(30, 28, `Cash $${Math.round(this.cash)}   (goal $1500)`, 24, '#123', 'left'), T(1160, 28, `${Math.ceil(this.len - this.t)} s left`, 22)];
+    ['Steel', 'Chips'].forEach((m, i) => { r.push(T(30, 90 + i * 70, `${m}: ${this.mat[i]}`, 22, '#123', 'left'), B('buy' + i, 180, 62 + i * 70, 210, 54, `Buy 5 for $${this.price[i]}`, () => this.buy(i), this.price[i] <= [30, 45][i] ? '#a9e5b8' : '#f3d3c8', '#111', 20)) });
+    r.push(T(450, 80, 'In stock', 20, '#456', 'left')); Object.keys(P).forEach((p, i) => r.push(B('', 450 + i * 150, 100, 138, 64, `${p}\n${this.stock[p]}`, null, P[p][3], '#111', 20)));
+    this.lines.forEach((l, i) => { const x = 30 + i * 280; r.push(B('', x, 230, 265, 290, '', null, l.bad ? '#f7b3a6' : '#fff'), T(x + 132, 255, `Line ${i + 1}`, 22), T(x + 132, 290, l.bad ? 'BROKEN' : !l.p ? 'idle' : l.on ? `${l.p}: ${Math.ceil(P[l.p][2] - l.t)} s` : `${l.p}: no material`, 20));
+      if (l.bad) r.push(B('fix' + i, x + 40, 320, 185, 60, 'Repair $40', () => { if (this.cash >= 40) { this.cash -= 40; l.bad = false } }, '#d6452f', '#fff', 20)); else [...Object.keys(P), null].forEach((p, j) => r.push(B(`l${i}${p || 'Idle'}`, x + 20, 315 + j * 50, 225, 44, p ? `${p}` : 'Idle', () => this.set(i, p), p ? P[p][3] : '#ddd', '#111', 19, l.p === p ? { edge: '#06c', ew: 4 } : {}))) });
+    r.push(T(890, 215, 'Orders', 22, '#123', 'left')); this.orders.forEach((o, i) => { const y = 235 + i * 92, ok = this.stock[o.p] >= o.q; r.push(B('', 890, y, 370, 82, '', null, o.left < 20 ? '#ffd9cf' : '#fff'), T(905, y + 26, `#${o.id}  ${o.q} x ${o.p}`, 21, '#123', 'left'), T(905, y + 57, `$${o.pay}   ${Math.ceil(o.left)} s left`, 18, '#456', 'left'), B('ship' + o.id, 1150, y + 16, 96, 50, 'Ship', () => this.ship(o.id), ok ? '#59c178' : '#ddd', '#111', 20)) }); return r }
+}
+Factory.good = g => { for (const o of [...g.orders].sort((a, b) => a.left - b.left)) if (g.stock[o.p] >= o.q) return 'ship' + o.id; for (let i = 0; i < 3; i++) if (g.lines[i].bad) return 'fix' + i;
+  const need = { Widget: 0, Gadget: 0, Gizmo: 0 }; for (const o of g.orders) if (o.left > 15) need[o.p] += o.q; for (const p in need) need[p] -= g.stock[p]; const run = p => g.lines.filter(l => l.p == p && !l.bad).length;
+  if (g.mat[0] < 4 && g.cash > 80) return 'buy0'; if (g.mat[1] < 6 && g.cash > 80) return 'buy1';
+  const want = Object.keys(P).filter(p => need[p] > 0).sort((a, b) => run(a) - run(b) || need[b] * P[b][2] - need[a] * P[a][2]);
+  for (let i = 0; i < 3; i++) { const l = g.lines[i]; if (l.p && (need[l.p] > 0 && !(run(l.p) > 1 && want.some(p => !run(p))))) continue; const p = want.find(p => run(p) == 0) || (!l.p && want[0]); if (p && p != l.p) return `l${i}${p}`; if (!p && l.p && !want.length && g.stock[l.p] > 3) return `l${i}Idle` }
+  if (g.price[0] <= 25 && g.mat[0] < 14 && g.cash > 300) return 'buy0'; if (g.price[1] <= 35 && g.mat[1] < 18 && g.cash > 300) return 'buy1'; return null };
+K.factory = Factory; if (typeof module !== 'undefined') module.exports = Factory })(typeof Kit !== 'undefined' ? Kit : require('./kit.js'));

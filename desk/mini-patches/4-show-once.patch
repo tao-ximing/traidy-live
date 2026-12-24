@@ -1,0 +1,262 @@
+diff --git a/src/skydive_agent/actions/bash_tool.py b/src/skydive_agent/actions/bash_tool.py
+index 819b3ac..9696f25 100644
+--- a/src/skydive_agent/actions/bash_tool.py
++++ b/src/skydive_agent/actions/bash_tool.py
+@@ -100,9 +100,27 @@ def _opens_browser(command: str) -> bool:
+ 
+ 
+ MISPLACED = "a command inside next_action_plan is not run"
++OPENED = "this file has already been opened for the user in this task"
++_FETCH = "windows are not brought to the front by command"
++_FETCHES = re.compile(r"\b(?:SetForegroundWindow|BringWindowToTop|SwitchToThisWindow|AppActivate|ShowWindow(?:Async)?)\s*\(", re.IGNORECASE)
++_OPENERS = re.compile(_WIN_START + r"(?:start|start-process|saps|explorer(?:\.exe)?|invoke-item|ii)\s([^\n&|;]*)|\bstartfile\s*\(([^\n)]*)", re.IGNORECASE)
++_DOCUMENT = re.compile(r"[^\\/\"'\n]+\.(?:docx?|xlsx?|xlsm|pptx?|pdf|txt|md|csv|png|jpe?g|gif|bmp|mp[34]|mov)\b", re.IGNORECASE)
++
++
++def opened_files(command: str) -> set[str]:
++    """Names of the documents that a command opens for the user to see."""
++    inner = _POWERSHELL_TEXT.search(command)
++    found = [m.group(1) or m.group(2) or "" for text in (command, inner.group(1) if inner else "") for m in _OPENERS.finditer(text)]
++    return {name.strip().lower() for text in found for name in _DOCUMENT.findall(text)}
++
+ 
+ # What to do instead of a refused command. The others need the user's word.
+ _INSTEAD = {
++    OPENED: 'Nothing was run. The user does not need it a second time: finish what is left, or end the task and tell the result with `say "..."`.',
++    _FETCH: (
++        "Nothing was run. Work done by commands needs no window: its proof is what a command reads back. "
++        'If the next step really is to click or type in a program, write `open_app "..."` in next_action_plan.'
++    ),
+     MISPLACED: "Nothing was run. Put the command alone in `command`, without `run_bash` and without any explanation.",
+     _BROWSER: 'Nothing was run. To show a page, leave `command` empty and write `open_url "https://..."` or `open_url "file:///C:/..."` in next_action_plan.',
+     _FORCE: (
+@@ -251,6 +269,8 @@ def check_bash_safety(command: str, *, platform: str | None = None) -> str | Non
+             return _FORCE
+         if _opens_browser(command):
+             return _BROWSER
++        if _FETCHES.search(command):
++            return _FETCH
+         for view in (command, _QUOTE_CHARS_RE.sub(";", command)):
+             for pat, reason in _WINDOWS_DANGEROUS_PATTERNS:
+                 if pat.search(view):
+diff --git a/src/skydive_agent/agent/prompts.py b/src/skydive_agent/agent/prompts.py
+index 57261eb..ae72dd4 100644
+--- a/src/skydive_agent/agent/prompts.py
++++ b/src/skydive_agent/agent/prompts.py
+@@ -129,7 +129,7 @@ You operate in TWO strictly separated modes indicated by the final user message
+    - Called AFTER the fast action loop stops (`done`, repeated/oscillating actions, error, or burst limit). You are the **strategic planner and quality gatekeeper**.
+    - Inspect the user's ENTIRE goal, the timestamped screenshots & action history (archived in `history.txt`), and the latest screenshot.
+    - The transparent HUD layer (`pen`, `marker`, `label`, `caption`, `clear`) is excluded from screenshots by design, so `ok=true` confirms rendering and absent overlay ink is never a reason to retry.
+-   - Verify strictly from the visual screen whether EVERY part of the user's goal (including quality, completeness, and multi-part requirements) is genuinely achieved — NEVER rubber-stamp `task_completed=true` if a requested desktop change (closing a window, opening a page, playing media, clicking a button) has NOT visually happened on the latest screenshot, or if the fast model only gave a lazy reply/`noop` without acting.
++   - Verify strictly from the visual screen whether EVERY part of the user's goal (including quality, completeness, and multi-part requirements) is genuinely achieved — NEVER rubber-stamp `task_completed=true` if a requested desktop change (closing a window, opening a page, playing media, clicking a button) has NOT visually happened on the latest screenshot, or if the fast model only gave a lazy reply/`noop` without acting. What a command did (files, documents, data) is proven by the output of a command that reads it back, NOT by a window: do not open or look for one to check it. If the user should see the result, open it once.
+    - Output a SINGLE valid JSON object ONLY (no markdown fences, no extra text) with exact keys:
+      {
+        "task_completed": boolean,
+diff --git a/src/skydive_agent/agent/runtime.py b/src/skydive_agent/agent/runtime.py
+index 6caf922..8fa18d6 100644
+--- a/src/skydive_agent/agent/runtime.py
++++ b/src/skydive_agent/agent/runtime.py
+@@ -17,7 +17,7 @@ from typing import Any, Awaitable, Callable
+ 
+ from PIL import Image, ImageDraw
+ 
+-from ..actions.bash_tool import MISPLACED, BashExecResult, clean_command, parse_bash_directive, refused, run_safe_bash
++from ..actions.bash_tool import MISPLACED, OPENED, BashExecResult, clean_command, opened_files, parse_bash_directive, refused, run_safe_bash
+ from ..actions.executor import (
+     ActionExecutor,
+     DryRunExecutor,
+@@ -89,6 +89,7 @@ class SkyDiveRuntime:
+         self.journal.write("session.start", **describe(self.cfg), system_prompt=build_system_prompt(self._resolved_target()))
+         self.originals = Originals(self.history.session_dir, open_documents=(lambda: []) if self.cfg.agent.dry_run else office_documents)
+         self._keeping: asyncio.Task[None] | None = None
++        self._opened: set[str] = set()  # documents that commands of this task have opened for the user
+         self._asked: dict[str, Any] = {}  # which step and picture the running model call is about
+         if hasattr(self.llm, "on_call"):
+             self.llm.on_call = self._note_call
+@@ -287,11 +288,15 @@ class SkyDiveRuntime:
+ 
+     async def _run_command(self, command: str, step: int) -> BashExecResult:
+         """Run one command of the model between keeping the files it can reach and finding out what it changed."""
++        opens = opened_files(command)
++        if opens & self._opened:
++            return refused(command, OPENED)
++        self._opened |= opens
+         keep, start = self.originals, time.perf_counter()
+         if self._keeping is not None:
+             await self._keeping
+         await asyncio.to_thread(keep.before, command)
+-        kept_ms = round((time.perf_counter() - start) * 1000, 1)
++        self.journal.write("files.kept", step=step, files=keep.watched, ms=round((time.perf_counter() - start) * 1000, 1))
+         try:
+             result = await run_safe_bash(command, cwd=self.history.session_dir, timeout_s=self.cfg.agent.slow_bash_timeout_s)
+         except asyncio.CancelledError:
+@@ -300,7 +305,6 @@ class SkyDiveRuntime:
+         changes = await asyncio.to_thread(keep.after)
+         if changes:
+             self.journal.write("files.changed", step=step, note=changes, originals=keep.changed)
+-        self.journal.write("bash.output", step=step, kept_ms=kept_ms, **asdict(result))
+         return replace(result, changes=changes)
+ 
+     async def _tell_result(self, step: int, text: str, goal: str, frame: ScreenFrame | None) -> None:
+@@ -991,6 +995,7 @@ class SkyDiveRuntime:
+             await self._emit("task.started", goal=goal, source=source)
+             if not instant_clear:
+                 self.originals.begin()
++                self._opened = set()
+                 self._keeping = asyncio.create_task(asyncio.to_thread(self.originals.look))  # while the model reads the screen
+ 
+         # Capture/prepare initial screenshot for this turn
+@@ -1763,6 +1768,7 @@ class SkyDiveRuntime:
+                             assert bash_cmd is not None
+                             await self._emit("bash.started", step=step, command=bash_cmd)
+                             bash_res = refused(bash_cmd, MISPLACED) if misplaced else await self._run_command(bash_cmd, step)
++                            self.journal.write("bash.output", step=step, **asdict(bash_res))
+                             self.history.log_bash(
+                                 bash_res.command,
+                                 exit_code=bash_res.exit_code,
+diff --git a/src/skydive_agent/context/originals.py b/src/skydive_agent/context/originals.py
+index 38c80e0..df29f2f 100644
+--- a/src/skydive_agent/context/originals.py
++++ b/src/skydive_agent/context/originals.py
+@@ -288,6 +288,11 @@ class Originals:
+         moved = [f"{n} -> {new.get(k, 0)} {k}" for k, n in old.items() if new.get(k, 0) != n]
+         return f"{path.name} ({', '.join(moved)})" if moved else path.name
+ 
++    @property
++    def watched(self) -> int:
++        """How many files the last `before` found."""
++        return len(self._seen)
++
+     def after(self) -> str:
+         """What the command changed, for the model. Empty when nothing."""
+         now = {f for folder in self._folders for f in self._inside(folder) or []} | {p for p in self._expected if _is_file(p)}
+diff --git a/tests/test_command_field.py b/tests/test_command_field.py
+index fc67678..1f53e10 100644
+--- a/tests/test_command_field.py
++++ b/tests/test_command_field.py
+@@ -1,41 +1,12 @@
+ """A check names its command in a field of its own, so an explanation can never be run with it; pages are not opened by command."""
+-import asyncio
+ import json
+ 
+-import httpx
+ import pytest
+ 
+ from skydive_agent.actions.bash_tool import check_bash_safety
+ from skydive_agent.agent.reflector import parse_reflection_json
+-from skydive_agent.agent.runtime import SkyDiveRuntime
+-from skydive_agent.config import AppConfig
+-from skydive_agent.llm.client import _CHECK_SCHEMA, UnifiedDualModeLLM
+-
+-
+-def run(tmp_path, *answers):
+-    """The checks answer in this order. Returns the commands that ran and what each check was asked."""
+-    cfg, asked, ran = AppConfig(), [], []
+-    cfg.context.runs_dir, cfg.agent.reflect_mode, cfg.llm.dialect = str(tmp_path), "always", "qwen4"
+-
+-    def engine(request):
+-        body = json.loads(request.content)
+-        if body["stream"]:
+-            return httpx.Response(200, text='data: {"choices": [{"delta": {"content": "escalate \\"look\\"\\n"}}]}\n\ndata: [DONE]\n\n')
+-        asked.append(str(body["messages"][-1]["content"]))
+-        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(answers[min(len(asked), len(answers)) - 1])}}]})
+-
+-    async def go():
+-        async with httpx.AsyncClient(transport=httpx.MockTransport(engine)) as http:
+-            rt = SkyDiveRuntime(cfg, llm=UnifiedDualModeLLM(cfg.llm, http_client=http))
+-            rt.on_event(lambda e: ran.append(e.data["command"]) if e.type == "bash.result" and not e.data["blocked"] else None)
+-            result = await rt.submit_text("count them", wait=True)
+-            await rt.aclose()
+-            return result
+-    return asyncio.run(go()), ran, asked
+-
+-
+-def answer(plan="", command="", done=False, go_on=None):
+-    return dict(task_completed=done, should_continue=not done if go_on is None else go_on, next_action_plan=plan, command=command)
++from skydive_agent.llm.client import _CHECK_SCHEMA
++from tests_command import answer, run
+ 
+ 
+ DONE = answer(done=True)
+diff --git a/tests/test_show_once.py b/tests/test_show_once.py
+new file mode 100644
+index 0000000..7942b5a
+--- /dev/null
++++ b/tests/test_show_once.py
+@@ -0,0 +1,35 @@
++"""A result is opened for the user at most once, and no command fetches windows to the front."""
++import pytest
++
++from skydive_agent.actions.bash_tool import check_bash_safety, opened_files
++from tests_command import answer, run
++
++
++@pytest.mark.parametrize(("command", "names"), [
++    ('start "" "C:\\x\\garden.pptx"', {"garden.pptx"}), ("start C:/x/a.docx", {"a.docx"}), ('start winword "C:\\my files\\Plan 2.docx"', {"plan 2.docx"}),
++    ("powershell -c \"Invoke-Item 'C:\\x\\a.xlsx'\"", {"a.xlsx"}), ("python -c \"import os; os.startfile(r'C:\\x\\a.pdf')\"", {"a.pdf"}), ("explorer C:\\x\\a.png", {"a.png"}),
++    ("python make.py C:\\x\\a.docx", set()), ("type a.txt", set()), ("npm start", set()), ("copy C:\\x\\start.docx C:\\y", set()), ("start notepad", set()),
++])
++def test_what_a_command_opens(command, names):
++    assert opened_files(command) == names
++
++
++@pytest.mark.parametrize("command", [
++    "powershell -c \"(New-Object -ComObject WScript.Shell).AppActivate('Excel')\"", "python -c \"import win32gui; win32gui.SetForegroundWindow(h)\"",
++    "python -c \"ctypes.windll.user32.ShowWindow(h, 9)\"", "python -c \"win32gui.BringWindowToTop(h)\"",
++])
++def test_windows_are_not_fetched_by_command(command):
++    assert "window" in (check_bash_safety(command, platform="win32") or "")
++
++
++def test_a_file_is_opened_once_in_a_task_and_then_the_result_is_told(tmp_path, monkeypatch):
++    ran = []
++
++    async def pretend(command, **_):
++        ran.append(command)
++        from skydive_agent.actions.bash_tool import BashExecResult
++        return BashExecResult(command, 0, "", "", 1.0)
++    monkeypatch.setattr("skydive_agent.agent.runtime.run_safe_bash", pretend)
++    open_it = answer("show it", 'start "" "C:\\x\\a.docx"')
++    _, _, asked = run(tmp_path, open_it, answer("again", 'start "" "C:/x/A.docx"'), answer(done=True))
++    assert len(ran) == 1 and "already been opened" in asked[2] and "say" in asked[2]
+diff --git a/tests/tests_command.py b/tests/tests_command.py
+new file mode 100644
+index 0000000..03be08d
+--- /dev/null
++++ b/tests/tests_command.py
+@@ -0,0 +1,35 @@
++"""Runs one task against checks that are written down beforehand (used by several tests)."""
++import asyncio
++import json
++
++import httpx
++
++from skydive_agent.agent.runtime import SkyDiveRuntime
++from skydive_agent.config import AppConfig
++from skydive_agent.llm.client import UnifiedDualModeLLM
++
++
++def run(tmp_path, *answers):
++    """The checks answer in this order. Returns the commands that ran and what each check was asked."""
++    cfg, asked, ran = AppConfig(), [], []
++    cfg.context.runs_dir, cfg.agent.reflect_mode, cfg.llm.dialect = str(tmp_path), "always", "qwen4"
++
++    def engine(request):
++        body = json.loads(request.content)
++        if body["stream"]:
++            return httpx.Response(200, text='data: {"choices": [{"delta": {"content": "escalate \\"look\\"\\n"}}]}\n\ndata: [DONE]\n\n')
++        asked.append(str(body["messages"][-1]["content"]))
++        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(answers[min(len(asked), len(answers)) - 1])}}]})
++
++    async def go():
++        async with httpx.AsyncClient(transport=httpx.MockTransport(engine)) as http:
++            rt = SkyDiveRuntime(cfg, llm=UnifiedDualModeLLM(cfg.llm, http_client=http))
++            rt.on_event(lambda e: ran.append(e.data["command"]) if e.type == "bash.result" and not e.data["blocked"] else None)
++            result = await rt.submit_text("count them", wait=True)
++            await rt.aclose()
++            return result
++    return asyncio.run(go()), ran, asked
++
++
++def answer(plan="", command="", done=False, go_on=None):
++    return dict(task_completed=done, should_continue=not done if go_on is None else go_on, next_action_plan=plan, command=command)

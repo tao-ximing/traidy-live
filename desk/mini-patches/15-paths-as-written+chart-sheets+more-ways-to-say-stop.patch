@@ -1,0 +1,253 @@
+diff --git a/src/skydive_agent/actions/bash_tool.py b/src/skydive_agent/actions/bash_tool.py
+index fd5e1b7..979830c 100644
+--- a/src/skydive_agent/actions/bash_tool.py
++++ b/src/skydive_agent/actions/bash_tool.py
+@@ -85,7 +85,13 @@ _CLOSES = re.compile(r"\.(?:Close|Quit)\s*\(\s*(?!(?:SaveChanges\s*[:=]+\s*)?(?:
+ _SAVES = re.compile(r"\.Save(?:As2?|CopyAs)?\s*\(|\bReadOnly\s*[:=]+\s*(?:True|\$true|-?1)\b", re.IGNORECASE)
+ 
+ 
++_CHART = re.compile(r"(\w+)\s*=\s*[^\n;]*\bChartData\.Workbook\b(?!\s*\.)|\b(ChartData\.Workbook)\b")  # the small sheet behind a chart is part of its document
++
++
+ def _discards(command: str) -> bool:
++    charts = {name for m in _CHART.finditer(command) for name in m.groups() if name}
++    if charts:
++        command = re.sub(rf"\b(?:{'|'.join(map(re.escape, charts))})\.Close\s*\(", "chart_sheet(", command)
+     closes = _CLOSES.search(command) if _OFFICE.search(command) else None
+     return closes is not None and _SAVES.search(command, 0, closes.start()) is None
+ 
+diff --git a/src/skydive_agent/actions/parser.py b/src/skydive_agent/actions/parser.py
+index e2751f9..1de6998 100644
+--- a/src/skydive_agent/actions/parser.py
++++ b/src/skydive_agent/actions/parser.py
+@@ -7,7 +7,7 @@ import re
+ import shlex
+ import sys
+ 
+-from ..types import ActionCommand
++from ..types import ActionCommand, unescape
+ 
+ _STRING_VERBS = {"say", "reply", "answer", "popup", "speak", "type", "open_app", "open_url", "done", "escalate", "plan"}
+ _PREFIX_RE = re.compile(r"^(?:[-*•>]+\s*|\d+[.)]\s+|`+)")
+@@ -72,14 +72,7 @@ _DONE_BEHIND = re.compile(r"""(?<!\\)(?P<q>["'])\s*[,;.]?\s*(?:(?:and|then)\s+)?
+ def _unquote(s: str) -> str:
+     t = s.strip()
+     if len(t) >= 2 and t[0] == t[-1] and t[0] in ('"', "'"):
+-        inner = t[1:-1]
+-        return (
+-            inner.replace('\\"', '"')
+-            .replace("\\'", "'")
+-            .replace("\\n", "\n")
+-            .replace("\\t", "\t")
+-            .replace("\\\\", "\\")
+-        )
++        return unescape(t[1:-1])
+     return t
+ 
+ 
+diff --git a/src/skydive_agent/agent/runtime.py b/src/skydive_agent/agent/runtime.py
+index 56eb339..fcd3b58 100644
+--- a/src/skydive_agent/agent/runtime.py
++++ b/src/skydive_agent/agent/runtime.py
+@@ -11,6 +11,7 @@ import inspect
+ import io
+ import json
+ import math
++import re
+ import time
+ from dataclasses import asdict, replace
+ from typing import Any, Awaitable, Callable
+@@ -361,6 +362,7 @@ class SkyDiveRuntime:
+ 
+     async def _tell_result(self, step: int, text: str, goal: str, frame: ScreenFrame | None) -> None:
+         """The last word of a task: the model's answer and which files are not as they were."""
++        text = text if re.search(r"\w", text) else ""  # `say "..."`, copied from its instructions
+         text = "\n".join(t for t in (text, await asyncio.to_thread(self.originals.summary, goal)) if t)
+         if not text:
+             return
+diff --git a/src/skydive_agent/agent/said.py b/src/skydive_agent/agent/said.py
+index d325870..6c7f928 100644
+--- a/src/skydive_agent/agent/said.py
++++ b/src/skydive_agent/agent/said.py
+@@ -9,13 +9,14 @@ import re
+ 
+ _MARKS = re.compile(r"[\s。，！？、,.!?…~～]+")
+ _STOP = re.compile(
+-    r"(?:先|快|赶紧|马上|你|我|请|那)*"
++    r"(?:先|快|赶紧|马上|你|我|请|那|好了?|行了?|哎|诶|喂|嗯|呃)*"
+     r"(?:停+|停下|停下来|停止|停一下|停一停|暂停|暂停一下|打住|住手|等+|等等|等下|等一下|等一等|等一会儿?|等会儿?|稍等|稍等一下"
+     r"|别动|不要动|别弄了?|别做了|别搞了|不要弄了|不要做了|不做了|不弄了|取消|算了)"
+-    r"(?:吧|啊|呀|哦|了|先|停)*"
++    r"(?:吧|啊|呀|哦|了|先|停|嘛|嗯|呃)*"
+     r"|(?:please)?(?:stop|stopit|stopnow|wait|waitaminute|waitasecond|holdon|holdonasecond|pause|cancel|cancelthat|halt|nevermind)(?:please)?",
+     re.IGNORECASE,
+ )
++_HEARD_FOR_STOP = re.compile(r"你?停[个额]")  # what the recognizer makes of a lone, short 停; as a whole sentence it means nothing else
+ _GO_ON = re.compile(r"(?:你|请|好|好的|那|可以)*(?:继续|继续吧|继续做|继续弄|接着|接着做|接着弄|接着来)(?:吧|啊|呀|了)*|(?:please)?(?:continue|goon|carryon|resume)(?:please)?", re.IGNORECASE)
+ 
+ MORE = "The user has said something more, see the goal. Do what it asks for, or answer it with `say`."
+@@ -28,7 +29,8 @@ _NOT_STOPPED = "(The work was held for a moment while the user said this. Look a
+ 
+ 
+ def means_stop(text: str) -> bool:
+-    return bool(_STOP.fullmatch(_MARKS.sub("", text)))
++    plain = _MARKS.sub("", text)
++    return bool(_STOP.fullmatch(plain) or _HEARD_FOR_STOP.fullmatch(plain))
+ 
+ 
+ def means_go_on(text: str) -> bool:
+@@ -41,7 +43,8 @@ def taken_up_again(goal: str) -> str:
+ 
+ def stops_at_once(text: str) -> bool:
+     """While the sentence is still being spoken. A single 等 begins too many others, and stopping ends a running command."""
+-    return means_stop(text) and text.strip(" ，。！、,.!") != "等"
++    plain = _MARKS.sub("", text)
++    return bool(_STOP.fullmatch(plain)) and plain != "等"
+ 
+ 
+ def not_stopped(goal: str, text: str) -> str:
+diff --git a/src/skydive_agent/types.py b/src/skydive_agent/types.py
+index 32f901e..94b604a 100644
+--- a/src/skydive_agent/types.py
++++ b/src/skydive_agent/types.py
+@@ -11,6 +11,39 @@ from typing import Any, Literal
+ 
+ from pydantic import BaseModel, Field, model_validator
+ 
++_PATH_BEGINS = re.compile(r"(?<![A-Za-z])[A-Za-z]:(?=\\)|%\w+%(?=\\)")
++_PATH_PART = re.compile(r"(\\{1,2})([^\\/:*?\"<>|\r\n]+)")
++_NEW_LINE = re.compile(r"[nt](?=[A-Z\s*•\u3000-\u9fff-]|\d+[.)]|$)")  # after a path: `\nDone`, not the folder `\new`
++_FILE_NAME = re.compile(r"\.[A-Za-z0-9]{1,5}(?=$|[\s,;)])")
++_ESCAPED = re.compile(r"\\(.)", re.DOTALL)
++_MEANS = {"n": "\n", "t": "\t", '"': '"', "'": "'", "\\": "\\"}
++
++
++def _path_end(text: str, at: int) -> int:
++    """Where the Windows path ends whose first backslash stands at `at`."""
++    slash, before = len(_PATH_PART.match(text, at)[1]) if _PATH_PART.match(text, at) else 0, ""
++    while (part := _PATH_PART.match(text, at)) is not None:
++        ends = part[2][0] in "nt" and (len(part[1]) < slash or (len(part[1]) == 1 and (_NEW_LINE.match(part[2]) or _FILE_NAME.search(before))))
++        if ends:
++            break
++        at, before = part.end(), part[2]
++    return at
++
++
++def unescape(text: str) -> str:
++    r"""What a model wrote between quotes: `\n` is a new line there, but `C:\work\new` is a path."""
++    out, at = [], 0
++    while (path := _PATH_BEGINS.search(text, at)) is not None:
++        end = _path_end(text, path.end())
++        out += [_unescape(text[at:path.end()]), text[path.end():end].replace("\\\\", "\\")]
++        at = end
++    return "".join([*out, _unescape(text[at:])])
++
++
++def _unescape(text: str) -> str:
++    return _ESCAPED.sub(lambda m: _MEANS.get(m[1], m[0]), text)
++
++
+ _SHOWS = re.compile(r"""\s*open_(?:url|app)\s+["'][^"'\n]+["']\s*$""")
+ _SAID = re.compile(r"""\s*say\s+(?P<q>["'])(?P<text>.+?)(?P=q)\s*(?:\s\s*done\b.*)?$""", re.DOTALL)
+ 
+@@ -97,7 +130,7 @@ class ReflectionDecision(BaseModel):
+         """`say "..."` in the field for the command is meant for the user: it goes where such words belong."""
+         said = _SAID.match(self.command or "")
+         if said is not None:
+-            self.next_action_plan = f"say {json.dumps(said['text'].replace(chr(92) + 'n', chr(10)).replace(chr(92) + chr(34), chr(34)), ensure_ascii=False)}"
++            self.next_action_plan = f"say {json.dumps(unescape(said['text']), ensure_ascii=False)}"
+             self.command = ""
+         elif _SHOWS.match(self.command or ""):  # the fast model does these, not the shell
+             self.next_action_plan = f"{self.next_action_plan}\n{(self.command or '').strip()}".strip()
+diff --git a/tests/test_command_field.py b/tests/test_command_field.py
+index 74d35f2..1dd1764 100644
+--- a/tests/test_command_field.py
++++ b/tests/test_command_field.py
+@@ -4,8 +4,10 @@ import json
+ import pytest
+ 
+ from skydive_agent.actions.bash_tool import check_bash_safety
++from skydive_agent.actions.parser import parse_action_line
+ from skydive_agent.agent.reflector import parse_reflection_json
+ from skydive_agent.llm.client import _CHECK_SCHEMA
++from skydive_agent.types import unescape
+ from tests_command import answer, run
+ 
+ 
+@@ -96,3 +98,27 @@ def test_done_on_the_same_line_is_not_told_to_the_user():
+ def test_say_and_done_joined_by_and():
+     from skydive_agent.actions.parser import parse_action_line
+     assert parse_action_line('say "127 × 36 = 4,572" and done "calculated 4572"').args["text"] == "127 × 36 = 4,572"
++
++
++@pytest.mark.parametrize(("written", "meant"), [
++    (r"it is in C:\Users\me\work\traidy-live\new\table.xlsx", r"it is in C:\Users\me\work\traidy-live\new\table.xlsx"), (r"C:\\Users\\me\\new\\table", r"C:\Users\me\new\table"),
++    (r"%USERPROFILE%\notes\today", r"%USERPROFILE%\notes\today"), (r"C:\work\n", "C:\\work\n"), (r"saved C:\x\a.txt\nNext: b", "saved C:\\x\\a.txt\nNext: b"), (r"in C:\x\bench\nDone", "in C:\\x\\bench\nDone"),
++    (r"C:\\x\\bench\nnew: a", "C:\\x\\bench\nnew: a"), (r"C:\x\a.txt and\nb.txt", "C:\\x\\a.txt and\nb.txt"), (r"one\ntwo\tthree", "one\ntwo\tthree"), (r"a \"b\" c\\n", 'a "b" c\\n'), (r"Note:\nfirst", "Note:\nfirst"),
++])
++def test_a_path_keeps_its_letters(written, meant):
++    r"""`...\work\traidy-live` was told with a tab in it; `type "C:\new..."` would have pressed Enter."""
++    assert unescape(written) == meant
++
++
++@pytest.mark.parametrize("line", [r'type "C:\work\new\table.xlsx"', r'open_app "C:\work\new\table.xlsx"'])
++def test_a_path_is_typed_as_it_is_written(line):
++    assert parse_action_line(line).args["text"] == r"C:\work\new\table.xlsx"
++
++
++def test_dots_from_the_instructions_are_no_answer(tmp_path):
++    result, _, _ = run(tmp_path, answer('say "..." and done', done=True))
++    assert "..." not in str(result.get("answer", "")) and "..." not in told(tmp_path)
++
++
++def told(folder) -> str:
++    return " ".join(line for f in folder.rglob("journal.jsonl") for line in f.read_text(encoding="utf-8").splitlines() if '"assistant.reply"' in line)
+diff --git a/tests/test_originals.py b/tests/test_originals.py
+index f9714e0..faf6ca5 100644
+--- a/tests/test_originals.py
++++ b/tests/test_originals.py
+@@ -181,14 +181,16 @@ COM = "python - <<'EOF'\nimport win32com.client as w\napp = w.GetActiveObject('{
+ 
+ @pytest.mark.parametrize(("app", "lines"), [
+     ("Word", "app.ActiveDocument.Close(False)"), ("Word", "d = app.ActiveDocument\nd.Saved = True\nd.Close(0)"), ("Excel", "app.ActiveWorkbook.Close(SaveChanges=False)"),
+-    ("PowerPoint", "app.ActivePresentation.Close()"), ("Excel", "app.Quit()"), ("Word", "app.Documents.Open(r'C:\\a.docx').Close(False)")])
++    ("PowerPoint", "app.ActivePresentation.Close()"), ("PowerPoint", "wb = c.ChartData.Workbook\nwb.Close()\npres.Close()"), ("Excel", "app.Quit()"), ("Word", "app.Documents.Open(r'C:\\a.docx').Close(False)")])
+ def test_a_document_is_not_closed_without_saving(app, lines):
+     assert "not saved" in check_bash_safety(COM.format(app, lines), platform="win32")
+ 
+ 
+ @pytest.mark.parametrize(("app", "lines"), [
+     ("PowerPoint", "p = app.ActivePresentation\np.Save()\np.Close()"), ("Word", "app.ActiveDocument.Close(SaveChanges=True)"), ("Word", "app.ActiveDocument.Close(-1)"),
+-    ("Word", "d = app.Documents.Open(r'C:\\a.docx', ReadOnly=True)\nprint(d.Name)\nd.Close(False)"), ("Excel", "app.ActiveWorkbook.Save()")])
++    ("Word", "d = app.Documents.Open(r'C:\\a.docx', ReadOnly=True)\nprint(d.Name)\nd.Close(False)"), ("Excel", "app.ActiveWorkbook.Save()"),
++    ("PowerPoint", "c = shape.Chart\nc.ChartData.Activate()\nwb = c.ChartData.Workbook\nwb.Worksheets(1).Range('A1').Value = 1\nwb.Close()\npres.Save()"),
++    ("PowerPoint", "shape.Chart.ChartData.Workbook.Close()")])
+ def test_closing_after_saving_is_allowed(app, lines):
+     assert check_bash_safety(COM.format(app, lines), platform="win32") is None
+ 
+diff --git a/tests/test_said_meanwhile.py b/tests/test_said_meanwhile.py
+index a4bd4ae..3bf9787 100644
+--- a/tests/test_said_meanwhile.py
++++ b/tests/test_said_meanwhile.py
+@@ -14,18 +14,18 @@ from skydive_agent.llm.client import UnifiedDualModeLLM
+ from tests_command import answer
+ 
+ 
+-@pytest.mark.parametrize("text", ["停", "停停停！", "停一下。", "停了", "你停", "停啊", "别动了", "等一下", "等等，", "先停一下吧", "别动", "算了", "取消", "Stop.", "wait", "hold on", "please stop"])
++@pytest.mark.parametrize("text", ["停", "停停停！", "停一下。", "停了", "你停", "停啊", "别动了", "好了好了，停", "哎停停停", "行了别弄了", "嗯，等一下", "你停个。", "停额", "等一下", "等等，", "先停一下吧", "别动", "算了", "取消", "Stop.", "wait", "hold on", "please stop"])
+ def test_a_whole_sentence_that_means_stop(text):
+     assert means_stop(text)
+ 
+ 
+-@pytest.mark.parametrize("text", ["停车场在哪", "把音乐停一下", "等一下再发给他", "不对，是左边那个", "取消第三行的合并", "stop the music", "wait for the page and click ok", "继续", "嗯", ""])
++@pytest.mark.parametrize("text", ["停车场在哪", "把音乐停一下", "等一下再发给他", "不对，是左边那个", "取消第三行的合并", "stop the music", "wait for the page and click ok", "继续", "嗯", "", "别停", "不停", "你停个车", "等个人", "好了", "行", "停个三秒再点"])
+ def test_a_sentence_that_only_contains_such_a_word(text):
+     assert not means_stop(text)
+ 
+ 
+ def test_what_stops_before_the_sentence_is_over():
+-    assert stops_at_once("停") and stops_at_once("等一下，") and stops_at_once("stop") and not stops_at_once("等") and not stops_at_once("等于")
++    assert stops_at_once("停") and stops_at_once("等一下，") and stops_at_once("stop") and not stops_at_once("等") and not stops_at_once("等于") and not stops_at_once("你停个")
+ 
+ 
+ def test_going_on():

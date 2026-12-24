@@ -1,0 +1,191 @@
+diff --git a/src/skydive_agent/actions/bash_tool.py b/src/skydive_agent/actions/bash_tool.py
+index 8cc48a1..6508edc 100644
+--- a/src/skydive_agent/actions/bash_tool.py
++++ b/src/skydive_agent/actions/bash_tool.py
+@@ -162,6 +162,10 @@ _LOG_CHARS = 1_000_000  # of one command's output
+ _CMD_WRAPPER_RE = re.compile(r"^cmd(?:\.exe)?\s+(?:(?:/[a-z0-9]+)\s+)*/[ck]\s+", re.IGNORECASE)
+ 
+ 
++# The first quote belongs to the whole when the next one opens something: `"dir | find """`, not `"C:\my tool.exe" "a"`.
++_AROUND_ALL = re.compile(r'"(?:[^"]*"$|[^"]*[\s=(,]")')
++
++
+ def normalize_bash_command(command: str, *, platform: str | None = None) -> str:
+     """Normalize a model-supplied shell command for the host shell (Windows only).
+ 
+@@ -180,7 +184,7 @@ def normalize_bash_command(command: str, *, platform: str | None = None) -> str:
+         if not m:
+             break
+         rest = cmd[m.end() :].strip()
+-        if len(rest) >= 2 and rest[0] == '"' and rest[-1] == '"' and '"' not in rest[1:-1]:
++        if len(rest) >= 2 and rest[0] == '"' and rest[-1] == '"' and _AROUND_ALL.match(rest):
+             rest = rest[1:-1].strip()
+         cmd = rest
+     return cmd or original
+diff --git a/src/skydive_agent/agent/said.py b/src/skydive_agent/agent/said.py
+index 9e53d9d..d325870 100644
+--- a/src/skydive_agent/agent/said.py
++++ b/src/skydive_agent/agent/said.py
+@@ -9,14 +9,14 @@ import re
+ 
+ _MARKS = re.compile(r"[\s。，！？、,.!?…~～]+")
+ _STOP = re.compile(
+-    r"(?:先|快|赶紧|马上|你|请|那)*"
++    r"(?:先|快|赶紧|马上|你|我|请|那)*"
+     r"(?:停+|停下|停下来|停止|停一下|停一停|暂停|暂停一下|打住|住手|等+|等等|等下|等一下|等一等|等一会儿?|等会儿?|稍等|稍等一下"
+     r"|别动|不要动|别弄了?|别做了|别搞了|不要弄了|不要做了|不做了|不弄了|取消|算了)"
+-    r"(?:吧|啊|呀|哦|先|停)*"
++    r"(?:吧|啊|呀|哦|了|先|停)*"
+     r"|(?:please)?(?:stop|stopit|stopnow|wait|waitaminute|waitasecond|holdon|holdonasecond|pause|cancel|cancelthat|halt|nevermind)(?:please)?",
+     re.IGNORECASE,
+ )
+-_GO_ON = re.compile(r"(?:你|请|好|好的|那|可以)*(?:继续|继续吧|继续做|继续弄|接着|接着做|接着弄|接着来)(?:吧|啊)?|(?:please)?(?:continue|goon|carryon|resume)(?:please)?", re.IGNORECASE)
++_GO_ON = re.compile(r"(?:你|请|好|好的|那|可以)*(?:继续|继续吧|继续做|继续弄|接着|接着做|接着弄|接着来)(?:吧|啊|呀|了)*|(?:please)?(?:continue|goon|carryon|resume)(?:please)?", re.IGNORECASE)
+ 
+ MORE = "The user has said something more, see the goal. Do what it asks for, or answer it with `say`."
+ _SINCE = (
+@@ -39,6 +39,11 @@ def taken_up_again(goal: str) -> str:
+     return f"{goal}\n{_AGAIN}"
+ 
+ 
++def stops_at_once(text: str) -> bool:
++    """While the sentence is still being spoken. A single 等 begins too many others, and stopping ends a running command."""
++    return means_stop(text) and text.strip(" ，。！、,.!") != "等"
++
++
+ def not_stopped(goal: str, text: str) -> str:
+     """The stop was only the beginning of a longer sentence: the task goes on, with that sentence."""
+     return "\n".join([goal, _SINCE, f"- {text}", _NOT_STOPPED])
+diff --git a/src/skydive_agent/api/skydive_session.py b/src/skydive_agent/api/skydive_session.py
+index d7064ed..d226f6c 100644
+--- a/src/skydive_agent/api/skydive_session.py
++++ b/src/skydive_agent/api/skydive_session.py
+@@ -38,7 +38,7 @@ from ..actions.executor import (
+ )
+ from ..actions.parser import match_instant_clear, match_instant_partial_prep
+ from ..agent.runtime import SkyDiveRuntime, _OVERLAY_VERBS
+-from ..agent.said import means_stop
++from ..agent.said import means_stop, stops_at_once
+ from ..audio.asr import ASREvent
+ from ..context.history_store import HistoryStore
+ from ..llm.realtime_bridge import RealtimeSessionBridge, resolve_realtime_provider
+@@ -1008,13 +1008,19 @@ class SkydiveAppSession:
+         async with self._starting:  # sentences one after the other: the second must find the task of the first
+             await self._start(text, source=source)
+ 
++    async def _say_stopped(self, words: str) -> None:
++        await self.emit("say", text="已停下。说“继续”就接着做。" if re.search(r"[\u4e00-\u9fff]", words) else "Stopped. Say “continue” to go on.")
++
+     async def _start(self, text: str, *, source: str) -> None:
+         goal = title = text.strip()
+         if not goal:
+             return
+         if source == "voice" and self._stopped_early:
+             self._stopped_early = False
+-            goal = goal if means_stop(goal) else self.runtime.not_stopped(goal)
++            if means_stop(goal):
++                await self._say_stopped(goal)
++                return
++            goal = self.runtime.not_stopped(goal)
+         if means_stop(goal) and self.runtime.cfg.agent.add_while_running and not self.runtime.takes_words:
+             await self.set_label("Listening" if self.live_on else "Idle")  # nothing to stop
+             return
+@@ -1022,7 +1028,8 @@ class SkydiveAppSession:
+         self._consecutive_watch_noops = 0
+         if self.runtime.takes_words:
+             if (await self.runtime.submit_text(goal, source=source, wait=False))["status"] == "stopped":
+-                await self.emit("say", text="已停下。说“继续”就接着做。" if re.search(r"[\u4e00-\u9fff]", goal) else "Stopped. Say “continue” to go on.")
++                if source != "voice_part":  # the sentence may go on, and the task with it
++                    await self._say_stopped(goal)
+             else:
+                 await self.set_label("Working", detail="Action")
+             return
+@@ -1111,7 +1118,7 @@ class SkydiveAppSession:
+                 self._last_partial_text = partial
+                 print(f"[ASR PARTIAL] {asr_ev.elapsed_ms:.0f}ms -> {partial!r}", flush=True)
+                 await self.emit("live.transcript", role="user", text=partial, final=False)
+-                if means_stop(partial) and self.runtime.takes_words:
++                if stops_at_once(partial) and self.runtime.takes_words:
+                     self._stopped_early = True
+                     stopping = asyncio.create_task(self._start_task(partial, source="voice_part"))  # the end of the sentence must not cancel it
+                     self._early_dispatch_tasks.add(stopping)
+diff --git a/tests/test_commands_first.py b/tests/test_commands_first.py
+index 315b9ca..52159b2 100644
+--- a/tests/test_commands_first.py
++++ b/tests/test_commands_first.py
+@@ -3,7 +3,7 @@ import asyncio
+ 
+ import pytest
+ 
+-from skydive_agent.actions.bash_tool import run_safe_bash, split_script
++from skydive_agent.actions.bash_tool import normalize_bash_command, run_safe_bash, split_script
+ from skydive_agent.agent.prompts import build_system_prompt
+ 
+ 
+@@ -39,3 +39,10 @@ def test_a_script_runs_as_it_is_written(tmp_path):
+ def test_what_a_script_does_is_checked_too(tmp_path):
+     result = asyncio.run(run_safe_bash("python - <<'EOF'\nimport os\nos.kill(1, 9)\nEOF", cwd=tmp_path))
+     assert result.blocked
++
++
++@pytest.mark.parametrize(("written", "run"), [
++    ('cmd /c "dir C:\\Windows /ad /b | find /c /v """', 'dir C:\\Windows /ad /b | find /c /v ""'), ('cmd /c "dir /b"', "dir /b"),
++    ('cmd /c "C:\\my tools\\x.exe" "a b"', '"C:\\my tools\\x.exe" "a b"'), ('cmd.exe /c "type "C:\\my files\\a.txt""', 'type "C:\\my files\\a.txt"')])
++def test_quotes_around_the_whole_command_go_with_the_wrapper(written, run):
++    assert normalize_bash_command(written, platform="win32") == run
+diff --git a/tests/test_said_meanwhile.py b/tests/test_said_meanwhile.py
+index 7d0e19c..a4bd4ae 100644
+--- a/tests/test_said_meanwhile.py
++++ b/tests/test_said_meanwhile.py
+@@ -8,13 +8,13 @@ import httpx
+ import pytest
+ 
+ from skydive_agent.agent.runtime import SkyDiveRuntime
+-from skydive_agent.agent.said import means_go_on, means_stop
++from skydive_agent.agent.said import means_go_on, means_stop, stops_at_once
+ from skydive_agent.config import AppConfig
+ from skydive_agent.llm.client import UnifiedDualModeLLM
+ from tests_command import answer
+ 
+ 
+-@pytest.mark.parametrize("text", ["停", "停停停！", "停一下。", "等一下", "等等，", "先停一下吧", "别动", "算了", "取消", "Stop.", "wait", "hold on", "please stop"])
++@pytest.mark.parametrize("text", ["停", "停停停！", "停一下。", "停了", "你停", "停啊", "别动了", "等一下", "等等，", "先停一下吧", "别动", "算了", "取消", "Stop.", "wait", "hold on", "please stop"])
+ def test_a_whole_sentence_that_means_stop(text):
+     assert means_stop(text)
+ 
+@@ -24,6 +24,10 @@ def test_a_sentence_that_only_contains_such_a_word(text):
+     assert not means_stop(text)
+ 
+ 
++def test_what_stops_before_the_sentence_is_over():
++    assert stops_at_once("停") and stops_at_once("等一下，") and stops_at_once("stop") and not stops_at_once("等") and not stops_at_once("等于")
++
++
+ def test_going_on():
+     assert means_go_on("继续吧。") and means_go_on("好的继续") and means_go_on("go on") and not means_go_on("继续往下写三段")
+ 
+@@ -202,7 +206,7 @@ async def spoken(tmp_path, engine, *steps):
+     while not session.runtime.is_idle and time.monotonic() < end:
+         await asyncio.sleep(0.05)
+     await session.runtime.aclose()
+-    return events
++    return events + [("told", c.kwargs["text"]) for c in session.emit.call_args_list if c.args[0] == "say"]
+ 
+ 
+ SLOW = f'"{sys.executable}" -c "import time; time.sleep(4)"'
+@@ -211,6 +215,7 @@ SLOW = f'"{sys.executable}" -c "import time; time.sleep(4)"'
+ def test_stop_works_before_the_sentence_is_over(tmp_path):
+     events = asyncio.run(spoken(tmp_path, Engine([answer("", SLOW), answer(done=True)]), (None, "整理账单"), ("停", "停。")))
+     assert ("after part", True) in events and [k for k, _ in events].count("task.started") == 1
++    assert [t for k, t in events if k == "told"] == ["已停下。说“继续”就接着做。"]
+ 
+ 
+ def test_a_stop_that_was_only_the_beginning_of_a_sentence_loses_nothing(tmp_path):
+@@ -218,6 +223,7 @@ def test_a_stop_that_was_only_the_beginning_of_a_sentence_loses_nothing(tmp_path
+     events = asyncio.run(spoken(tmp_path, engine, (None, "整理账单"), ("等一下", "等一下再发给他，先存好")))
+     assert ("after part", True) in events
+     assert "整理账单" in engine.fast_asked[-1] and "等一下再发给他，先存好" in engine.fast_asked[-1]
++    assert not [t for k, t in events if k == "told" and "已停下" in t]
+ 
+ 
+ def test_stop_when_nothing_runs_starts_nothing(tmp_path):

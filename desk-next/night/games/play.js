@@ -1,0 +1,5 @@
+// node play.js NAME [games] [seconds between clicks]: pass rate of a player who clicks anything and of one who knows the game
+const [, , name, n = 20, gap = 1.3] = process.argv, C = require('./' + name + '.js');
+function game(seed, bot, gap) { const g = new C(seed); let next = 0; g.press('start'); while (!g.over && g.t < 600) { g.step(.05); if (name == 'kitchen' && !g.vip && g.t > 90) g.special(2); if (g.t >= next) { next = g.t + gap; const a = bot(g); if (typeof a == 'string') g.press(a); else if (a) a.key ? g.key(...a.key) : g.down(...a) } } return g }
+const any = g => { const l = g.all().filter(o => o.f && o.id != 'start'); return l.length ? (o => g.free ? g.free(o) : o.id)(l[Math.floor(Math.random() * l.length)]) : null };
+for (const [k, b] of [['random', any], ['good', C.good]]) { const r = []; for (let i = 1; i <= +n; i++) r.push(game(i, b, +gap)); const s = r.map(g => Math.round(g.score)).sort((a, b) => a - b); console.log(name, k, 'pass', r.filter(g => g.win).length + '/' + n, 'score', s[0], s[s.length >> 1], s[s.length - 1], '|', r.slice(0, 3).map(g => g.why).join(' ; ')) }

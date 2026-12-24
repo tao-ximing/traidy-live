@@ -1,0 +1,919 @@
+diff --git a/config.toml b/config.toml
+index 19b8a5c..230db36 100644
+--- a/config.toml
++++ b/config.toml
+@@ -81,3 +81,10 @@ early_action_max_per_utterance = 5
+ allow_slow_bash = true
+ slow_bash_timeout_s = 30.0
+ slow_max_tool_rounds = 12
++
++# Prices for the log, per million tokens. A model on this computer costs nothing; a model not listed: cost unknown.
++# deepseek-flash: US dollars, off-peak, read 2026-12-24 (https://api-docs.deepseek.com/quick_start/pricing); at peak hours twice as much.
++[prices.deepseek-flash]
++in = 0.15
++cached = 0.003
++out = 0.6
+diff --git a/src/skydive_agent/actions/bash_tool.py b/src/skydive_agent/actions/bash_tool.py
+index 04be26b..c986ed4 100644
+--- a/src/skydive_agent/actions/bash_tool.py
++++ b/src/skydive_agent/actions/bash_tool.py
+@@ -73,6 +73,8 @@ _WINDOWS_DANGEROUS_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+ # `pwsh -c '...'` or `cmd /c "..."` to the anchored patterns above.
+ _QUOTE_CHARS_RE = re.compile(r"[\"'`]")
+ 
++_LOG_CHARS = 1_000_000  # of one command's output
++
+ _CMD_WRAPPER_RE = re.compile(r"^cmd(?:\.exe)?\s+(?:(?:/[a-z0-9]+)\s+)*/[ck]\s+", re.IGNORECASE)
+ 
+ 
+@@ -209,9 +211,8 @@ async def run_safe_bash(
+     *,
+     cwd: str | Path,
+     timeout_s: float = 30.0,
+-    max_output_chars: int = 6000,
+ ) -> BashExecResult:
+-    """Execute a shell command asynchronously with safety checks, timeout, and bounded output."""
++    """Execute a shell command asynchronously with safety checks and a timeout."""
+     t0 = time.perf_counter()
+     command = normalize_bash_command(command)
+     reason = check_bash_safety(command)
+@@ -235,8 +236,9 @@ async def run_safe_bash(
+     try:
+         raw_out, raw_err = await asyncio.wait_for(proc.communicate(), timeout=max(1.0, timeout_s))
+         elapsed = (time.perf_counter() - t0) * 1000.0
+-        out = decode_process_output(raw_out)[: max_output_chars * 2]
+-        err = decode_process_output(raw_err)[: max_output_chars * 2]
++        # Kept whole for the log; `format_text` cuts what the model gets.
++        out = decode_process_output(raw_out)[:_LOG_CHARS]
++        err = decode_process_output(raw_err)[:_LOG_CHARS]
+         return BashExecResult(
+             command=command,
+             exit_code=int(proc.returncode or 0),
+diff --git a/src/skydive_agent/actions/windows_executor.py b/src/skydive_agent/actions/windows_executor.py
+index 5c75d92..2f252db 100644
+--- a/src/skydive_agent/actions/windows_executor.py
++++ b/src/skydive_agent/actions/windows_executor.py
+@@ -714,6 +714,15 @@ def recent_synthetic_esc(window_s: float = 0.20) -> bool:
+     return (time.monotonic() - _LAST_SYNTHETIC_ESC_AT) <= window_s
+ 
+ 
++def _main_screen(monitors: list[dict[str, Any]]) -> dict[str, Any]:
++    """The primary display, the one pointer and keyboard work on. `mss` lists all displays joined first, then each
++    display in the order of Windows, where the primary one need not come first; it always begins at (0, 0)."""
++    single = monitors[1:] or monitors
++    marked = (m for m in single if m.get("is_primary"))
++    at_origin = (m for m in single if m["left"] == 0 and m["top"] == 0)
++    return next(marked, None) or next(at_origin, None) or single[0]
++
++
+ def capture_windows_screen(*, max_edge: int = 1280, jpeg_quality: int = 65, seq: int = 0) -> ScreenFrame:
+     """Capture the primary Windows display via `mss` (if installed) or native Win32 GDI `BitBlt`."""
+     if sys.platform != "win32" and os.environ.get("MINISKYDIVE_ALLOW_MSS_SIM") != "1":
+@@ -725,7 +734,7 @@ def capture_windows_screen(*, max_edge: int = 1280, jpeg_quality: int = 65, seq:
+         import mss  # type: ignore[import-not-found]
+ 
+         with mss.mss() as sct:
+-            mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
++            mon = _main_screen(sct.monitors)
+             raw = sct.grab(mon)
+             rgb = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+     except Exception:
+diff --git a/src/skydive_agent/agent/runtime.py b/src/skydive_agent/agent/runtime.py
+index c6108b6..dfaf98c 100644
+--- a/src/skydive_agent/agent/runtime.py
++++ b/src/skydive_agent/agent/runtime.py
+@@ -11,6 +11,7 @@ import inspect
+ import io
+ import math
+ import time
++from dataclasses import asdict
+ from typing import Any, Awaitable, Callable
+ 
+ from PIL import Image, ImageDraw
+@@ -33,6 +34,7 @@ from ..audio.asr import FastASR, make_asr
+ from ..audio.vad import StreamingVAD, make_vad
+ from ..config import AppConfig
+ from ..context.history_store import HistoryStore, parse_recall_directive
++from ..context.journal import Journal, cost, describe, tokens
+ from ..context.memory import SharedKVCacheMemory32K
+ from ..llm.client import DualModeLLM, UnifiedDualModeLLM
+ from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
+@@ -81,6 +83,11 @@ class SkyDiveRuntime:
+         self.executor: ActionExecutor = executor or self._build_default_executor()
+         self.vad: StreamingVAD = make_vad(self.cfg.vad)
+         self.memory = SharedKVCacheMemory32K(build_system_prompt(self._resolved_target()), self.cfg.context)
++        self.journal = Journal(self.history.session_dir / "journal.jsonl", secrets=self._secrets)
++        self.journal.write("session.start", **describe(self.cfg), system_prompt=build_system_prompt(self._resolved_target()))
++        self._asked: dict[str, Any] = {}  # which step and picture the running model call is about
++        if hasattr(self.llm, "on_call"):
++            self.llm.on_call = self._note_call
+         self.reflector = PostActionReflector(self.llm)
+         self._frame_provider = frame_provider
+         self._fresh_frame_provider = fresh_frame_provider
+@@ -260,7 +267,22 @@ class SkyDiveRuntime:
+     def on_event(self, cb: EventCallback) -> None:
+         self._callbacks.append(cb)
+ 
++    def _secrets(self) -> list[str]:
++        llm = self.cfg.llm
++        return [k for k in (llm.api_key(), llm.fallback_api_key_value, self.cfg.asr.api_key()) if k]
++
++    def _about_to_ask(self, step: int, frame: ScreenFrame | None) -> None:
++        self._asked = {"step": step}
++        if frame is not None:
++            self._asked.update(picture=frame.seq, picture_age_ms=round((time.time() - frame.ts) * 1000))
++
++    def _note_call(self, record: dict[str, Any]) -> None:
++        count = tokens(record.pop("usage", None) or {})
++        price = cost(count, self.cfg.prices.get(record["model"]), record["base_url"])
++        self.journal.write("model.call", **({} if record["call"] == "prefill" else self._asked), **record, tokens=count, cost=price)
++
+     async def _emit(self, kind: str, **data: Any) -> None:
++        self.journal.write(kind, **data)
+         ev = EngineEvent(kind, data)  # type: ignore[arg-type]
+         for q in list(self._subscribers):
+             if q.full():
+@@ -1206,6 +1228,7 @@ class SkyDiveRuntime:
+                         self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
+                     action_messages = self.memory.messages()
+ 
++                self._about_to_ask(step, latest_attached)
+                 parser = LineActionParser()
+                 raw_chunks: list[str] = []
+                 step_results: list[ActionResult] = []
+@@ -1611,6 +1634,7 @@ class SkyDiveRuntime:
+                 think_recorder = asyncio.create_task(_record_frames_during_think())
+                 try:
+                     await self._emit("reflection.started", step=step)
++                    self._about_to_ask(step, post_frame)
+                     report = await self.reflector.evaluate(
+                         goal=goal,
+                         step=step,
+@@ -1655,6 +1679,7 @@ class SkyDiveRuntime:
+                         if recall_req is None and bash_cmd is None:
+                             break
+                         tool_rounds += 1
++                        self._about_to_ask(step, None)
+                         if recall_req is not None:
+                             await self._emit("history.recalling", step=step, request=decision.next_action_plan[:80])
+                             recalled = self.history.recall_window(
+@@ -1691,6 +1716,7 @@ class SkyDiveRuntime:
+                                 cwd=self.history.session_dir,
+                                 timeout_s=self.cfg.agent.slow_bash_timeout_s,
+                             )
++                            self.journal.write("bash.output", step=step, **asdict(bash_res))
+                             self.history.log_bash(
+                                 bash_res.command,
+                                 exit_code=bash_res.exit_code,
+@@ -1858,6 +1884,7 @@ class SkyDiveRuntime:
+             await asyncio.gather(self._prefill_task, return_exceptions=True)
+             self._prefill_task = None
+         await self.stop_current(reason="shutdown")
++        self.journal.write("session.end", requests=self._user_request_count, uptime_s=round(time.time() - self._started_at, 1))
+         if self._owns_llm:
+             if hasattr(self.llm, "aclose"):
+                 await self.llm.aclose()
+diff --git a/src/skydive_agent/api/skydive_session.py b/src/skydive_agent/api/skydive_session.py
+index a105385..a9bf2fc 100644
+--- a/src/skydive_agent/api/skydive_session.py
++++ b/src/skydive_agent/api/skydive_session.py
+@@ -38,6 +38,7 @@ from ..actions.executor import (
+ )
+ from ..actions.parser import match_instant_clear, match_instant_partial_prep
+ from ..agent.runtime import SkyDiveRuntime, _OVERLAY_VERBS
++from ..audio.asr import ASREvent
+ from ..context.history_store import HistoryStore
+ from ..llm.realtime_bridge import RealtimeSessionBridge, resolve_realtime_provider
+ from ..types import ActionCommand, ActionResult, EngineEvent, ScreenFrame
+@@ -540,6 +541,13 @@ class _SkydiveWireExecutor:
+         )
+ 
+ 
++# Not in the log: they repeat what `action.emit` and `frame.captured` say, many times a second.
++_NOISE = frozenset({
++    "cursor.move", "computer.safety.started", "computer.safety.finished", "computer.commands", "ink.draw", "media.frame.request",
++    "media.frame.meta", "media.frame.result", "computer.command.results", "ax.query", "ax.result",
++})
++
++
+ class SkydiveAppSession:
+     """One connected `Skydive-Agent.app` WebSocket session backed by `SkyDiveRuntime`."""
+ 
+@@ -806,6 +814,8 @@ class SkydiveAppSession:
+                 self._utterance_emitted_ink = True
+             else:
+                 self._utterance_emitted_ink = False
++        if kind not in _NOISE:
++            self.runtime.journal.write(f"window.{kind}", **data)
+         payload = json.dumps(
+             {
+                 "type": kind,
+@@ -1074,6 +1084,7 @@ class SkydiveAppSession:
+         async def _run_partial() -> None:
+             try:
+                 asr_ev = await self.runtime.asr.transcribe(pcm16k, 16000)
++                self._note_speech(asr_ev, pcm16k, whole=False)
+                 if gen != self._utterance_gen or not self.runtime.vad.in_speech:
+                     return
+                 partial = asr_ev.text.strip()
+@@ -1129,6 +1140,9 @@ class SkydiveAppSession:
+         t = asyncio.create_task(_run_partial())
+         self._partial_asr_task = t
+ 
++    def _note_speech(self, heard: ASREvent, pcm16k: bytes, *, whole: bool) -> None:
++        self.runtime.journal.write("speech.text", text=heard.text, whole=whole, ms=round(heard.elapsed_ms, 1), sound_ms=round(len(pcm16k) / 32))
++
+     def _spawn_asr_job(self, pcm16k: bytes) -> None:
+         self._asr_in_flight += 1
+         cancel_gen = self._speech_cancel_gen
+@@ -1136,6 +1150,7 @@ class SkydiveAppSession:
+         async def _run() -> None:
+             try:
+                 asr_ev = await self.runtime.asr.transcribe(pcm16k, 16000)
++                self._note_speech(asr_ev, pcm16k, whole=True)
+                 if cancel_gen != self._speech_cancel_gen:
+                     return
+                 transcript = asr_ev.text.strip()
+@@ -1155,6 +1170,7 @@ class SkydiveAppSession:
+                     return
+                 self.runtime.set_soft_pause(False)
+                 print(f"[ASR ERROR] {exc}", flush=True)
++                self.runtime.journal.write("speech.error", error=f"{type(exc).__name__}: {exc}")
+                 await self.emit(
+                     "error",
+                     code="audio",
+@@ -1225,6 +1241,7 @@ class SkydiveAppSession:
+                         self._utterance_emitted_ink = False
+                         self._cancel_partial_asr()
+                         print(f"[VAD] speech_start prob={ev.speech_prob}", flush=True)
++                        self.runtime.journal.write("speech.start", during=self.runtime._state)
+                         # Instantly soft-pause pending GUI clicks (both user tasks and proactive screen watch!)
+                         if self.runtime._state in ("running", "watching"):
+                             self.runtime.set_soft_pause(True)
+@@ -1236,6 +1253,7 @@ class SkydiveAppSession:
+                         self._utterance_gen += 1
+                         self._cancel_partial_asr()
+                         print(f"[VAD] speech_end duration={ev.duration_ms:.0f}ms bytes={len(ev.pcm)}", flush=True)
++                        self.runtime.journal.write("speech.end", sound_ms=round(ev.duration_ms), during=self.runtime._state)
+                         await self.emit("live.activity", who="user", active=False)
+                         self._spawn_asr_job(ev.pcm)
+             else:
+@@ -1252,6 +1270,8 @@ class SkydiveAppSession:
+         d = event.get("data")
+         if not isinstance(d, dict):
+             return
++        if etype not in _NOISE:
++            self.runtime.journal.write("person." + str(etype), **{str(k): v for k, v in d.items()})
+ 
+         if etype == "session.create":
+             modes = d.get("modes") or []
+diff --git a/src/skydive_agent/config.py b/src/skydive_agent/config.py
+index 1a5ef40..4bb3ced 100644
+--- a/src/skydive_agent/config.py
++++ b/src/skydive_agent/config.py
+@@ -189,6 +189,7 @@ class AppConfig:
+     vad: VADConfig = field(default_factory=VADConfig)
+     asr: ASRConfig = field(default_factory=ASRConfig)
+     agent: AgentConfig = field(default_factory=AgentConfig)
++    prices: dict[str, dict[str, float]] = field(default_factory=dict)  # model -> {in, cached, out} per million tokens, for the log
+ 
+ 
+ def _apply_section(target: Any, data: dict[str, Any]) -> None:
+@@ -234,6 +235,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
+         for sec in ("server", "llm", "context", "vad", "asr", "agent"):
+             if isinstance(raw.get(sec), dict):
+                 _apply_section(getattr(cfg, sec), raw[sec])
++        cfg.prices = {k: v for k, v in raw.get("prices", {}).items() if isinstance(v, dict) and "in" in v and "out" in v}
+         # Resolve relative runs_dir safely: never write inside a signed/read-only `.app` bundle or read-only DMG!
+         runs_p = Path(cfg.context.runs_dir).expanduser()
+         if not runs_p.is_absolute():
+diff --git a/src/skydive_agent/context/journal.py b/src/skydive_agent/context/journal.py
+new file mode 100644
+index 0000000..891c9b2
+--- /dev/null
++++ b/src/skydive_agent/context/journal.py
+@@ -0,0 +1,182 @@
++"""The complete log of a session: `journal.jsonl` beside `history.txt`.
++
++`history.txt` and `events.jsonl` are what the model reads back and are cut short for it. This file is for people: every event,
++model call (with tokens, times and cost), command output, spoken sentence and changed file, one JSON object a line.
++
++Lines are numbered, and each carries a hash of the line before it, so a missing or changed line is found:
++
++    python -m skydive_agent.context.journal runs/desktop/journal.jsonl          is it whole?
++    python -m skydive_agent.context.journal runs/desktop/journal.jsonl --read   the same, as text to read
++"""
++from __future__ import annotations
++
++import hashlib
++import json
++import platform
++import re
++import subprocess
++import sys
++import threading
++import time
++from dataclasses import asdict
++from functools import lru_cache
++from pathlib import Path
++from typing import Any, Callable, Iterable
++
++from ..config import AppConfig
++from ..types import format_ts
++
++_LOCK = threading.Lock()  # sessions of one server write to the same file
++_TAIL = 1 << 16
++_KEYS = re.compile(r"(?i)\b(?:sk|oc_sk|ghp|gho|xox[abp]|AIza)[-_][A-Za-z0-9_\-]{16,}|(?<=bearer )[A-Za-z0-9._\-]{16,}")
++_PICTURES = re.compile(r"data:image/[a-z]+;base64,[A-Za-z0-9+/=]+")
++
++
++def _hash(line: str) -> str:
++    return hashlib.sha256(line.encode("utf-8")).hexdigest()[:16]
++
++
++class Journal:
++    def __init__(self, path: Path, *, secrets: Callable[[], Iterable[str]] = lambda: ()):
++        self.path, self._secrets = Path(path), secrets
++        self._size, self._n, self._last = -1, 0, ""
++        self._failed = False
++
++    def _catch_up(self) -> str:
++        """Where the file stands, also after a restart or another writer. Returns what has to precede the next line."""
++        size = self.path.stat().st_size if self.path.exists() else 0
++        if size == self._size:
++            return ""
++        self._n, self._last, self._size = 0, "", size
++        if not size:
++            return ""
++        with self.path.open("rb") as f:
++            reach = _TAIL
++            while True:
++                f.seek(max(0, size - reach))
++                tail = f.read()
++                whole = [s for s in tail.split(b"\n")[:-1] if s]
++                if len(whole) > 1 or reach >= size:
++                    break
++                reach *= 4
++        for raw in reversed(whole):
++            try:
++                self._n, self._last = json.loads(raw)["n"], raw.decode("utf-8")
++                break
++            except (ValueError, KeyError, TypeError):
++                continue
++        return "" if tail.endswith(b"\n") else "\n"
++
++    def _clean(self, text: str) -> str:
++        text = _KEYS.sub("[key]", _PICTURES.sub("[picture]", text))
++        for secret in self._secrets():
++            if secret and len(secret) >= 8:
++                text = text.replace(secret, "[key]")
++        return text
++
++    def write(self, kind: str, **data: Any) -> None:
++        """Never raises: the work goes on without its log, and says so once."""
++        now = time.time()
++        try:
++            with _LOCK:
++                gap = self._catch_up()
++                head = {"n": self._n + 1, "ts": format_ts(now), "kind": kind}
++                body = {k: v for k, v in data.items() if k not in head and k != "prev"}
++                line = self._clean(json.dumps({**head, **body, "prev": _hash(self._last)}, ensure_ascii=False, default=str))
++                with self.path.open("a", encoding="utf-8", newline="\n") as f:
++                    f.write(gap + line + "\n")
++                self._n, self._last, self._size = self._n + 1, line, self.path.stat().st_size
++        except (OSError, ValueError, TypeError) as e:
++            if not self._failed:
++                print(f"[JOURNAL] the log cannot be written: {type(e).__name__}: {e}", flush=True)
++            self._failed = True
++
++
++def check(path: Path) -> tuple[int, int | None]:
++    """(number of lines, the first line that does not follow from the one before it or None)."""
++    last, count = "", 0
++    with Path(path).open(encoding="utf-8") as f:
++        for count, line in enumerate(f, 1):
++            line = line.rstrip("\n")
++            try:
++                row = json.loads(line)
++                if row["prev"] != _hash(last) or row["n"] != count:
++                    return count, count
++            except (ValueError, KeyError, TypeError):
++                return count, count
++            last = line
++    return count, None
++
++
++def tokens(usage: dict[str, Any]) -> dict[str, int]:
++    """The counts that DeepSeek, OpenAI and Basalt name differently."""
++    inside, out = usage.get("prompt_tokens_details") or {}, usage.get("completion_tokens_details") or {}
++    return {
++        "in": int(usage.get("prompt_tokens") or 0),
++        "cached": int(usage.get("prompt_cache_hit_tokens") or inside.get("cached_tokens") or 0),
++        "out": int(usage.get("completion_tokens") or 0),
++        "thinking": int(out.get("reasoning_tokens") or 0),
++    }
++
++
++def cost(count: dict[str, int], price: dict[str, float] | None, base_url: str) -> float | None:
++    """In the currency of the price list, which is per million tokens. A model on this computer costs nothing; None: not known."""
++    if re.match(r"https?://(127\.0\.0\.1|localhost|\[::1\])([:/]|$)", base_url):
++        return 0
++    if not price:
++        return None
++    fresh = count["in"] - count["cached"]
++    return round((fresh * price["in"] + count["cached"] * price.get("cached", price["in"]) + count["out"] * price["out"]) / 1e6, 8)
++
++
++@lru_cache(maxsize=1)
++def _version() -> dict[str, Any]:
++    """The commit, and a hash of the source itself: it may have been changed since the commit."""
++    source = Path(__file__).resolve().parents[1]
++    code = hashlib.sha256(b"".join(p.read_bytes().replace(b"\r\n", b"\n") for p in sorted(source.rglob("*.py")))).hexdigest()[:12]
++    try:
++        flags = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
++        done = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=source, capture_output=True, text=True, timeout=5, **flags)
++        commit = done.stdout.strip() if done.returncode == 0 else ""
++    except (OSError, subprocess.SubprocessError):
++        commit = ""
++    return {"commit": commit, "source": code}
++
++
++def _screens() -> list[dict[str, Any]]:
++    try:
++        import mss
++
++        with mss.mss() as sct:
++            return [{k: m.get(k) for k in ("left", "top", "width", "height", "is_primary")} for m in sct.monitors[1:]]
++    except Exception:  # no screen, or `mss` is not installed: the log can do without
++        return []
++
++
++def describe(cfg: AppConfig) -> dict[str, Any]:
++    """What a session ran with; keys are left out."""
++    llm = cfg.llm
++    return {
++        "version": _version(),
++        "computer": {"system": platform.platform(), "python": platform.python_version(), "screens": [] if cfg.agent.dry_run else _screens()},
++        "model": {"name": llm.model, "base_url": re.sub(r"//[^/@]*@", "//", llm.base_url), "dialect": llm.dialect, "effort": llm.reflect_reasoning_effort,
++                  "max_out": [llm.action_max_tokens, llm.reflect_max_tokens], "timeout_s": llm.timeout_s},
++        "speech": {"mode": cfg.asr.mode, "model": cfg.asr.model, "language": cfg.asr.language, **asdict(cfg.vad)},
++        "settings": {"agent": asdict(cfg.agent), "context": asdict(cfg.context)},
++    }
++
++
++def _readable(path: Path) -> None:
++    for line in Path(path).open(encoding="utf-8"):
++        row = json.loads(line)
++        rest = {k: v for k, v in row.items() if k not in ("n", "ts", "kind", "prev") and v not in (None, "", [], {})}
++        print(f"{row['n']:>6} {row['ts'][11:]} {row['kind']:<18} {json.dumps(rest, ensure_ascii=False)[:600]}")
++
++
++if __name__ == "__main__":
++    sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
++    if "--read" in sys.argv:
++        _readable(Path(sys.argv[1]))
++    lines, broken = check(Path(sys.argv[1]))
++    print(f"{lines} lines, unbroken" if broken is None else f"broken at line {broken}")
++    sys.exit(broken is not None)
+diff --git a/src/skydive_agent/llm/client.py b/src/skydive_agent/llm/client.py
+index 74fc1dc..d327421 100644
+--- a/src/skydive_agent/llm/client.py
++++ b/src/skydive_agent/llm/client.py
+@@ -15,8 +15,9 @@ import json
+ import os
+ import time
+ import uuid
++from contextlib import aclosing
+ from dataclasses import dataclass, field
+-from typing import Any, AsyncIterator, Protocol
++from typing import Any, AsyncIterator, Callable, Protocol
+ 
+ import httpx
+ 
+@@ -37,6 +38,28 @@ def _ensure_loopback_no_proxy() -> None:
+             os.environ[key] = ",".join(items)
+ 
+ 
++# What a check answers (ReflectionDecision). A server that can hold a reply to a schema gets it, so the model cannot
++# answer with a tool call or another JSON object instead.
++_CHECK_SCHEMA = {
++    "type": "object",
++    "properties": {
++        "task_completed": {"type": "boolean"},
++        "should_continue": {"type": "boolean"},
++        "next_action_plan": {"type": "string"},
++    },
++    "required": ["task_completed", "should_continue", "next_action_plan"],
++    "additionalProperties": False,
++}
++
++
++def _last_words(messages: list[dict[str, Any]]) -> str:
++    """What is new in this call: the text of the last message, with a mark for each picture."""
++    content = messages[-1].get("content") if messages else ""
++    if isinstance(content, str):
++        return content
++    return "\n".join(str(p.get("text", "[picture]")) for p in content or [] if isinstance(p, dict))
++
++
+ @dataclass
+ class LLMCallResult:
+     content: str
+@@ -72,6 +95,7 @@ class UnifiedDualModeLLM:
+         )
+         self.last_usage: dict[str, Any] = {}
+         self.last_ttft_ms: float | None = None
++        self.on_call: Callable[[dict[str, Any]], None] | None = None  # told about every finished, failed or cut call
+         self._dedup_checked: bool = False
+         self._dedup_enabled: bool = False
+         self._uploaded_img_keys: set[str] = set()
+@@ -205,6 +229,13 @@ class UnifiedDualModeLLM:
+             payload["chat_template_kwargs"] = template_kwargs
+         return payload
+ 
++    def _check_format(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
++        """Qwen4 runs on engines that enforce a schema. The state cleanup is asked through here too and answers other fields."""
++        cleanup = bool(messages) and "[MODE: LOW_THINK_STATE_CLEANUP]" in str(messages[-1].get("content"))[:200]
++        if self.cfg.dialect.lower() == "qwen4" and not cleanup:
++            return {"type": "json_schema", "json_schema": {"name": "check", "schema": _CHECK_SCHEMA}}
++        return {"type": "json_object"}
++
+     def build_low_reflect_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
+         payload: dict[str, Any] = {
+             "model": self.cfg.model,
+@@ -212,7 +243,7 @@ class UnifiedDualModeLLM:
+             "stream": False,
+             "temperature": 0.2,
+             "max_tokens": self.cfg.reflect_max_tokens,
+-            "response_format": {"type": "json_object"},
++            "response_format": self._check_format(messages),
+         }
+         if self._supports_template_kwargs():
+             template_kwargs: dict[str, Any] = {
+@@ -226,7 +257,33 @@ class UnifiedDualModeLLM:
+             payload["chat_template_kwargs"] = template_kwargs
+         return payload
+ 
++    def _report(self, call: str, messages: list[dict[str, Any]], start: float, error: BaseException | None = None, **more: Any) -> None:
++        if self.on_call is not None:
++            self.on_call({
++                "call": call,
++                "model": self.cfg.model,
++                "base_url": self.cfg.base_url,
++                "turns": len(messages),
++                "asked": _last_words(messages),
++                "ms": round((time.perf_counter() - start) * 1000, 1),
++                "error": f"{type(error).__name__}: {error}" if error else None,
++                **more,
++            })
++
+     async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
++        start, answer, error = time.perf_counter(), [], None
++        try:
++            async with aclosing(self._stream_fast_action(messages)) as pieces:
++                async for piece in pieces:
++                    answer.append(piece)
++                    yield piece
++        except BaseException as exc:
++            error = exc
++            raise
++        finally:
++            self._report("fast", messages, start, error, first_ms=self.last_ttft_ms, usage=dict(self.last_usage), answer="".join(answer))
++
++    async def _stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+         await self._ensure_dedup_probe()
+         self.last_usage = {}
+         self.last_ttft_ms = None
+@@ -288,6 +345,17 @@ class UnifiedDualModeLLM:
+                 raise
+ 
+     async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
++        start = time.perf_counter()
++        call = "cleanup" if "[MODE: LOW_THINK_STATE_CLEANUP]" in _last_words(messages)[:200] else "check"
++        try:
++            res = await self._reflect_low_thinking(messages)
++        except BaseException as exc:
++            self._report(call, messages, start, exc)
++            raise
++        self._report(call, messages, start, usage=dict(res.usage), answer=res.content, thought=res.reasoning_content)
++        return res
++
++    async def _reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
+         await self._ensure_dedup_probe()
+         t0 = time.perf_counter()
+         force_keys: set[str] | None = None
+@@ -343,7 +411,7 @@ class UnifiedDualModeLLM:
+             rescue_payload["stream"] = False
+             rescue_payload.pop("stream_options", None)
+             rescue_payload["max_tokens"] = 512
+-            rescue_payload["response_format"] = {"type": "json_object"}
++            rescue_payload["response_format"] = self._check_format(messages)
+             r2 = await self._client.post(self._endpoint(), headers=self._headers(), json=rescue_payload)
+             if r2.status_code < 400:
+                 c2 = r2.json().get("choices") or []
+@@ -366,6 +434,7 @@ class UnifiedDualModeLLM:
+         """
+         import asyncio
+ 
++        start = time.perf_counter()
+         await self._ensure_dedup_probe()
+         req_msgs = list(messages)
+         if not req_msgs or req_msgs[-1].get("role") != "user":
+@@ -391,6 +460,7 @@ class UnifiedDualModeLLM:
+         else:
+             await _send(fast_payload)
+         self._uploaded_img_keys.update(newly_sent)
++        self._report("prefill", messages, start)
+         return (time.perf_counter() - t0) * 1000.0
+ 
+     async def detect_max_model_len(self) -> int | None:
+diff --git a/src/skydive_agent/types.py b/src/skydive_agent/types.py
+index 195a328..8ed8a87 100644
+--- a/src/skydive_agent/types.py
++++ b/src/skydive_agent/types.py
+@@ -37,7 +37,9 @@ class ScreenFrame:
+ 
+     def estimate_image_tokens(self, default_tokens: int = 900) -> int:
+         if self.width > 0 and self.height > 0:
+-            return max(512, min(1600, (self.width * self.height) // 600))
++            pixels = self.width * self.height
++            # Qwen4 reads about one token per 1,000 pixels (measured: 1280x720 about 900, 1920x1080 about 2,100).
++            return max(512, min(1600, pixels // 600), pixels // 960)
+         return default_tokens
+ 
+ 
+diff --git a/tests/test_journal.py b/tests/test_journal.py
+new file mode 100644
+index 0000000..3715fbf
+--- /dev/null
++++ b/tests/test_journal.py
+@@ -0,0 +1,137 @@
++"""The complete log: every step in one file, in order, unbroken, without keys."""
++import asyncio
++import json
++
++import httpx
++import pytest
++
++from skydive_agent.agent.runtime import SkyDiveRuntime
++from skydive_agent.config import AppConfig
++from skydive_agent.context.journal import Journal, check
++from skydive_agent.llm.client import UnifiedDualModeLLM
++
++KEY = "sk-" + "a1b2c3d4" * 4
++
++
++def lines(path):
++    return [json.loads(s) for s in path.read_text(encoding="utf-8").splitlines()]
++
++
++def test_lines_are_numbered_and_a_changed_or_missing_one_is_found(tmp_path):
++    log = Journal(tmp_path / "journal.jsonl")
++    for i in range(4):
++        log.write("step", i=i, text="打开表格")
++    assert [r["n"] for r in lines(log.path)] == [1, 2, 3, 4]
++    assert check(log.path) == (4, None)
++    whole = log.path.read_text(encoding="utf-8").splitlines(keepends=True)
++    log.path.write_text("".join([whole[0], whole[1].replace('"i": 1', '"i": 7'), *whole[2:]]), encoding="utf-8")
++    assert check(log.path)[1] == 3
++    log.path.write_text("".join([whole[0], *whole[2:]]), encoding="utf-8")
++    assert check(log.path)[1] == 2
++
++
++def test_a_second_start_and_a_second_writer_go_on_in_the_same_chain(tmp_path):
++    first = Journal(tmp_path / "journal.jsonl")
++    first.write("a")
++    second = Journal(tmp_path / "journal.jsonl")
++    second.write("b", text="x" * 300_000)
++    first.write("c")
++    assert check(first.path) == (3, None)
++
++
++def test_a_half_written_last_line_does_not_swallow_the_next(tmp_path):
++    log = Journal(tmp_path / "journal.jsonl")
++    log.write("a")
++    with log.path.open("a", encoding="utf-8") as f:
++        f.write('{"n": 2, "kind": "cut o')
++    log.write("b")
++    good = [s for s in log.path.read_text(encoding="utf-8").splitlines() if s.endswith("}")]
++    assert json.loads(good[-1])["kind"] == "b"
++
++
++def test_keys_and_pictures_stay_out(tmp_path):
++    log = Journal(tmp_path / "journal.jsonl", secrets=lambda: ["my-own-key-123"])
++    log.write("bash.started", command=f"curl -H 'Authorization: Bearer {KEY}' x", other="my-own-key-123")
++    log.write("model.call", asked="data:image/jpeg;base64," + "QUJD" * 500)
++    text = log.path.read_text(encoding="utf-8")
++    assert KEY not in text and "my-own-key-123" not in text and "QUJDQUJD" not in text
++    assert check(log.path) == (2, None)
++
++
++def test_a_log_that_cannot_be_written_does_not_stop_the_work(tmp_path, capsys):
++    log = Journal(tmp_path / "missing" / "journal.jsonl")
++    log.write("a")
++    log.write("b")
++    assert capsys.readouterr().out.count("[JOURNAL]") == 1
++
++
++def engine(request: httpx.Request) -> httpx.Response:
++    body = json.loads(request.content)
++    if body["stream"]:
++        parts = [{"choices": [{"delta": {"content": 'say "hello"\n'}}]},
++                 {"choices": [], "usage": {"prompt_tokens": 1000, "completion_tokens": 10, "prompt_tokens_details": {"cached_tokens": 600}}}]
++        return httpx.Response(200, text="".join(f"data: {json.dumps(p)}\n\n" for p in parts) + "data: [DONE]\n\n")
++    return httpx.Response(200, json={
++        "choices": [{"message": {"content": '{"task_completed": true, "should_continue": false, "next_action_plan": ""}', "reasoning_content": "it is done"}}],
++        "usage": {"prompt_tokens": 1200, "completion_tokens": 40, "completion_tokens_details": {"reasoning_tokens": 25}}})
++
++
++def run_one(tmp_path, base_url="http://127.0.0.1:9/v1", prices=None, answer=engine):
++    cfg = AppConfig()
++    cfg.context.runs_dir, cfg.agent.reflect_mode = str(tmp_path), "always"
++    cfg.llm.base_url, cfg.llm.model, cfg.prices = base_url, "some-model", prices or {}
++
++    async def go():
++        async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as http:
++            rt = SkyDiveRuntime(cfg, llm=UnifiedDualModeLLM(cfg.llm, http_client=http))
++            await rt.submit_text("say hello", wait=True)
++            await rt.aclose()
++            return rt.journal.path
++    path = asyncio.run(go())
++    assert check(path)[1] is None
++    return lines(path)
++
++
++def test_one_request_is_in_the_log_from_start_to_end(tmp_path):
++    rows = run_one(tmp_path)
++    kinds = [r["kind"] for r in rows]
++    assert kinds[0] == "session.start" and kinds[-1] == "session.end"
++    for kind in ("input.accepted", "task.started", "action.emit", "action.result", "assistant.reply", "reflection.json", "task.completed"):
++        assert kind in kinds
++    start = rows[0]
++    assert start["model"]["name"] == "some-model" and start["version"] and start["settings"]["agent"]["reflect_mode"] == "always"
++    fast, slow = [r for r in rows if r["kind"] == "model.call"]
++    assert (fast["call"], fast["tokens"], fast["cost"]) == ("fast", {"in": 1000, "cached": 600, "out": 10, "thinking": 0}, 0)
++    assert fast["first_ms"] is not None and fast["ms"] >= fast["first_ms"] and 'say "hello"' in fast["answer"]
++    assert "say hello" in fast["asked"]
++    assert (slow["call"], slow["tokens"]["thinking"], slow["thought"]) == ("check", 25, "it is done")
++
++
++def test_the_cost_comes_from_the_price_list_or_is_unknown(tmp_path):
++    fast = next(r for r in run_one(tmp_path / "a", "https://example.com/v1", {"some-model": {"in": 1.0, "cached": 0.1, "out": 2.0}}) if r["kind"] == "model.call")
++    assert fast["cost"] == pytest.approx((400 * 1.0 + 600 * 0.1 + 10 * 2.0) / 1e6)
++    fast = next(r for r in run_one(tmp_path / "b", "https://example.com/v1") if r["kind"] == "model.call")
++    assert fast["cost"] is None
++
++
++def test_a_model_that_fails_is_in_the_log(tmp_path):
++    rows = run_one(tmp_path, answer=lambda _: httpx.Response(500, text="out of memory"))
++    call = next(r for r in rows if r["kind"] == "model.call")
++    assert "out of memory" in call["error"]
++    assert any(r["kind"] == "error" for r in rows)
++
++
++def test_the_whole_output_of_a_command_is_kept(tmp_path):
++    asked = []
++
++    def answer(request):
++        body = json.loads(request.content)
++        if body["stream"]:
++            return httpx.Response(200, text='data: {"choices": [{"delta": {"content": "escalate \\"look\\"\\n"}}]}\n\ndata: [DONE]\n\n')
++        asked.append(1)
++        plan = "run_bash python -c \"print('row ' * 5000)\"" if len(asked) == 1 else ""
++        text = json.dumps({"task_completed": not plan, "should_continue": bool(plan), "next_action_plan": plan})
++        return httpx.Response(200, json={"choices": [{"message": {"content": text}}]})
++    rows = run_one(tmp_path, answer=answer)
++    done = next(r for r in rows if r["kind"] == "bash.output")
++    assert done["stdout"].count("row") == 5000
+diff --git a/tests/test_llm_and_asr.py b/tests/test_llm_and_asr.py
+index 0b719e3..3896466 100644
+--- a/tests/test_llm_and_asr.py
++++ b/tests/test_llm_and_asr.py
+@@ -23,7 +23,7 @@ def test_qwen4_and_deepseek_dialects_toggle_thinking_correctly():
+     assert q_ref["stream"] is False
+     assert q_ref["reasoning_effort"] == "low"
+     assert q_ref["chat_template_kwargs"]["enable_thinking"] is True
+-    assert q_ref["response_format"] == {"type": "json_object"}
++    assert q_ref["response_format"]["type"] == "json_schema"  # its three fields, see test_local_model.py
+ 
+     ds_llm = UnifiedDualModeLLM(LLMConfig(dialect="deepseek", model="vision-model-fast"))
+     d_fast = ds_llm.build_fast_action_payload([{"role": "user", "content": "hi"}])
+diff --git a/tests/test_local_model.py b/tests/test_local_model.py
+new file mode 100644
+index 0000000..1f9978e
+--- /dev/null
++++ b/tests/test_local_model.py
+@@ -0,0 +1,51 @@
++"""What a model on this computer needs: checks held to a schema, and its real room for pictures."""
++import asyncio
++import json
++
++import httpx
++
++from skydive_agent.config import LLMConfig
++from skydive_agent.llm.client import UnifiedDualModeLLM
++from skydive_agent.types import ScreenFrame
++
++FIELDS = {"task_completed", "should_continue", "next_action_plan"}
++ASKED = [{"role": "user", "content": "[MODE: LOW_THINK_REFLECT]\nIs it done?"}]
++
++
++def test_a_check_by_qwen4_is_held_to_its_three_fields():
++    form = UnifiedDualModeLLM(LLMConfig(dialect="qwen4")).build_low_reflect_payload(ASKED)["response_format"]
++    assert form["type"] == "json_schema"
++    schema = form["json_schema"]["schema"]
++    assert set(schema["required"]) == set(schema["properties"]) == FIELDS
++    assert schema["additionalProperties"] is False
++
++
++def test_other_models_and_the_state_cleanup_keep_their_form():
++    cleanup = [{"role": "user", "content": [{"type": "text", "text": "[MODE: LOW_THINK_STATE_CLEANUP]\nWhat is resolved?"}]}]
++    assert UnifiedDualModeLLM(LLMConfig(dialect="deepseek")).build_low_reflect_payload(ASKED)["response_format"] == {"type": "json_object"}
++    assert UnifiedDualModeLLM(LLMConfig(dialect="qwen4")).build_low_reflect_payload(cleanup)["response_format"] == {"type": "json_object"}
++
++
++def test_the_second_try_after_an_empty_check_has_the_same_form():
++    seen = []
++
++    def engine(request: httpx.Request) -> httpx.Response:
++        body = json.loads(request.content)
++        seen.append(body)
++        answer = "" if len(seen) == 1 else '{"task_completed": true, "should_continue": false, "next_action_plan": ""}'
++        return httpx.Response(200, json={"choices": [{"message": {"content": answer, "reasoning_content": "long"}}]})
++
++    async def ask():
++        async with httpx.AsyncClient(transport=httpx.MockTransport(engine)) as http:
++            llm = UnifiedDualModeLLM(LLMConfig(dialect="qwen4", base_url="http://127.0.0.1:9/v1"), http_client=http)
++            llm._dedup_probed = True
++            return await llm.reflect_low_thinking(ASKED)
++
++    assert json.loads(asyncio.run(ask()).content)["task_completed"] is True
++    checks = [b for b in seen if "response_format" in b]
++    assert len(checks) == 2 and all(b["response_format"]["type"] == "json_schema" for b in checks)
++
++
++def test_a_full_hd_picture_is_not_counted_too_small():
++    assert ScreenFrame(b"", 1920, 1080).estimate_image_tokens() >= 2100
++    assert ScreenFrame(b"", 1280, 720).estimate_image_tokens() == 1536
+diff --git a/tests/test_two_screens.py b/tests/test_two_screens.py
+new file mode 100644
+index 0000000..2155e31
+--- /dev/null
++++ b/tests/test_two_screens.py
+@@ -0,0 +1,56 @@
++"""The picture shows the screen the hands work on, also when Windows lists another screen first."""
++import sys
++import types
++
++import pytest
++
++from skydive_agent.actions import windows_executor as we
++
++LEFT_MAIN = {"left": 0, "top": 0, "width": 300, "height": 200}
++RIGHT = {"left": 300, "top": 0, "width": 250, "height": 200}
++ALL = {"left": 0, "top": 0, "width": 550, "height": 200}
++
++
++@pytest.fixture
++def grabbed(monkeypatch):
++    """Stands in for `mss`; returns a function that sets the listed screens and gives back the one photographed."""
++    seen = []
++
++    class Screens:
++        monitors: list = []
++
++        def __enter__(self):
++            return self
++
++        def __exit__(self, *_):
++            return None
++
++        def grab(self, screen):
++            seen.append(screen)
++            size = (screen["width"], screen["height"])
++            return types.SimpleNamespace(size=size, bgra=bytes(size[0] * size[1] * 4))
++
++    monkeypatch.setitem(sys.modules, "mss", types.SimpleNamespace(mss=Screens))
++    monkeypatch.setenv("MINISKYDIVE_ALLOW_MSS_SIM", "1")
++
++    def take(*screens):
++        Screens.monitors = [ALL, *screens]
++        frame = we.capture_windows_screen(max_edge=0)
++        return seen[-1], (frame.width, frame.height)
++
++    return take
++
++
++def test_the_main_screen_is_photographed_when_it_is_listed_second(grabbed):
++    screen, size = grabbed({**RIGHT, "is_primary": False}, {**LEFT_MAIN, "is_primary": True})
++    assert (screen["left"], size) == (0, (300, 200))
++
++
++def test_an_older_mss_does_not_say_which_screen_is_the_main_one(grabbed):
++    screen, _ = grabbed(RIGHT, LEFT_MAIN)
++    assert screen["left"] == 0
++
++
++def test_a_single_screen_is_photographed_as_before(grabbed):
++    screen, _ = grabbed(LEFT_MAIN)
++    assert screen["left"] == 0

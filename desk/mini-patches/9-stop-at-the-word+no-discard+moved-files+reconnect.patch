@@ -1,0 +1,501 @@
+diff --git a/src/skydive_agent/actions/bash_tool.py b/src/skydive_agent/actions/bash_tool.py
+index d2d3a28..fd5d555 100644
+--- a/src/skydive_agent/actions/bash_tool.py
++++ b/src/skydive_agent/actions/bash_tool.py
+@@ -79,6 +79,18 @@ _FORCED_END = re.compile(
+     re.IGNORECASE,
+ )
+ 
++# Closing a document without saving does the same. It may be the user's, with words in it that are nowhere else.
++_DISCARD = "closing a document that way loses what is not saved in it"
++_OFFICE = re.compile(r"\b(?:Word|Excel|PowerPoint)\.Application\b", re.IGNORECASE)
++_CLOSES = re.compile(r"\.(?:Close|Quit)\s*\(\s*(?!(?:SaveChanges\s*[:=]+\s*)?(?:True|\$true|-1|1)\b)|\.Saved\s*=\s*(?:True|\$true|-?1)\b")
++_SAVES = re.compile(r"\.Save(?:As2?|CopyAs)?\s*\(|\bReadOnly\s*[:=]+\s*(?:True|\$true|-?1)\b", re.IGNORECASE)
++
++
++def _discards(command: str) -> bool:
++    closes = _CLOSES.search(command) if _OFFICE.search(command) else None
++    return closes is not None and _SAVES.search(command, 0, closes.start()) is None
++
++
+ # Pages are shown by `open_url`, which every client carries out and checks. A command starts another browser window each time.
+ _BROWSER = "a browser is not opened by command"
+ _BROWSERS = r"(?:msedge|chrome|firefox|brave)(?:\.exe)?\b"
+@@ -124,6 +136,10 @@ _INSTEAD = {
+         "Nothing was run. Work done by commands needs no window: its proof is what a command reads back. "
+         'If the next step really is to click or type in a program, write `open_app "..."` in next_action_plan.'
+     ),
++    _DISCARD: (
++        "Nothing was run. Change the document where it is open, or call its Save() before Close(). To take back your own changes use Undo(), "
++        "or save, close and copy the file back from `originals`. A document you only want to read: Open(..., ReadOnly=True)."
++    ),
+     MISPLACED: "Nothing was run. Put the command alone in `command`, without `run_bash` and without any explanation.",
+     _BROWSER: 'Nothing was run. To show a page, leave `command` empty and write `open_url "https://..."` or `open_url "file:///C:/..."` in next_action_plan.',
+     _FORCE: (
+@@ -288,6 +304,8 @@ def check_bash_safety(command: str, *, platform: str | None = None) -> str | Non
+     if _is_windows(platform):
+         if _FORCED_END.search(command):
+             return _FORCE
++        if _discards(command):
++            return _DISCARD
+         if _opens_browser(command):
+             return _BROWSER
+         if _FETCHES.search(command):
+diff --git a/src/skydive_agent/actions/parser.py b/src/skydive_agent/actions/parser.py
+index c2b64ae..668bd16 100644
+--- a/src/skydive_agent/actions/parser.py
++++ b/src/skydive_agent/actions/parser.py
+@@ -66,6 +66,9 @@ def _clean_line(raw: str) -> str:
+     return s
+ 
+ 
++_DONE_BEHIND = re.compile(r"""(?<!\\)(?P<q>["'])\s+done(?:\s+["'].*)?\s*$""", re.DOTALL)  # `say "..." done "..."` in one line
++
++
+ def _unquote(s: str) -> str:
+     t = s.strip()
+     if len(t) >= 2 and t[0] == t[-1] and t[0] in ('"', "'"):
+@@ -249,7 +252,7 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
+         except (ValueError, OverflowError):
+             return None
+     if first_verb in _STRING_VERBS and len(parts) == 2:
+-        text = _unquote(parts[1])
++        text = _unquote(_DONE_BEHIND.sub(r"\g<q>", parts[1]) if first_verb == "say" else parts[1])
+         if text:
+             if first_verb in ("say", "reply", "answer", "popup", "speak"):
+                 norm_verb = "say"
+diff --git a/src/skydive_agent/agent/prompts.py b/src/skydive_agent/agent/prompts.py
+index 2bd785d..2088dc4 100644
+--- a/src/skydive_agent/agent/prompts.py
++++ b/src/skydive_agent/agent/prompts.py
+@@ -28,7 +28,7 @@ _COMMANDS_FIRST_CHECK = (
+     "   - **Commands first**: whenever a command can do or find out the next step, use `command`; plan clicks only for what only the screen can do. "
+     "What a picture shows is read from the screenshot: open the picture on the screen and look, commands cannot see. "
+     "A document that is open in Word, Excel or PowerPoint is changed where it is open, never by closing the program or writing the file behind it: "
+-    "`win32com.client.GetActiveObject('Word.Application')` (`Excel.Application`, `PowerPoint.Application`) in Python, then `Save()`. "
++    "`win32com.client.GetActiveObject('Word.Application')` (`Excel.Application`, `PowerPoint.Application`) in Python, then `Save()`. Several may be open: take the one whose `FullName` is meant, not simply the active one. "
+     "When the user wants something back as it was: `originals\\<time>\\` in the folder your commands start in holds the files as they were before each task.\n"
+ )
+ _FAST_ANCHOR = "   - For questions, summaries, or replies needing no GUI clicks"
+diff --git a/src/skydive_agent/agent/runtime.py b/src/skydive_agent/agent/runtime.py
+index bdb6a16..70adb85 100644
+--- a/src/skydive_agent/agent/runtime.py
++++ b/src/skydive_agent/agent/runtime.py
+@@ -53,7 +53,7 @@ from ..llm.client import DualModeLLM, UnifiedDualModeLLM
+ from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
+ from .prompts import build_system_prompt
+ from .reflector import PostActionReflector
+-from .said import MORE, Said, means_go_on, means_stop, taken_up_again
++from .said import MORE, Said, means_go_on, means_stop, not_stopped, taken_up_again
+ 
+ EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
+ _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
+@@ -671,6 +671,10 @@ class SkyDiveRuntime:
+         running = self._active_task is not None and not self._active_task.done()
+         return self.cfg.agent.add_while_running and running and self._state == "running" and not self._closing
+ 
++    def not_stopped(self, text: str) -> str:
++        """The task that was stopped by the beginning of this sentence, with the sentence added."""
++        return not_stopped(self._stopped_goal, text) if self._stopped_goal else text
++
+     async def make_room(self) -> None:
+         """Before a new task: a finished one tells its result to the end, any other is stopped."""
+         if self._active_task is not None and self._closing:
+diff --git a/src/skydive_agent/agent/said.py b/src/skydive_agent/agent/said.py
+index 2699374..9e53d9d 100644
+--- a/src/skydive_agent/agent/said.py
++++ b/src/skydive_agent/agent/said.py
+@@ -24,6 +24,7 @@ _SINCE = (
+     "the later words count. Answer a question with `say` and go on with the work:"
+ )
+ _AGAIN = "(The user had stopped this and now says to go on. Look at what is already done and do only the rest.)"
++_NOT_STOPPED = "(The work was held for a moment while the user said this. Look at what is already done and do only the rest.)"
+ 
+ 
+ def means_stop(text: str) -> bool:
+@@ -38,6 +39,11 @@ def taken_up_again(goal: str) -> str:
+     return f"{goal}\n{_AGAIN}"
+ 
+ 
++def not_stopped(goal: str, text: str) -> str:
++    """The stop was only the beginning of a longer sentence: the task goes on, with that sentence."""
++    return "\n".join([goal, _SINCE, f"- {text}", _NOT_STOPPED])
++
++
+ class Said:
+     """The sentences of one task, and how many of them the model has been given."""
+ 
+diff --git a/src/skydive_agent/api/skydive_session.py b/src/skydive_agent/api/skydive_session.py
+index da0f38e..7f60d30 100644
+--- a/src/skydive_agent/api/skydive_session.py
++++ b/src/skydive_agent/api/skydive_session.py
+@@ -38,6 +38,7 @@ from ..actions.executor import (
+ )
+ from ..actions.parser import match_instant_clear, match_instant_partial_prep
+ from ..agent.runtime import SkyDiveRuntime, _OVERLAY_VERBS
++from ..agent.said import means_stop
+ from ..audio.asr import ASREvent
+ from ..context.history_store import HistoryStore
+ from ..llm.realtime_bridge import RealtimeSessionBridge, resolve_realtime_provider
+@@ -577,6 +578,7 @@ class SkydiveAppSession:
+         self._early_dispatch_tasks: set[asyncio.Task[Any]] = set()
+         self._partial_asr_task: asyncio.Task[Any] | None = None
+         self._last_partial_text: str = ""
++        self._stopped_early = False  # the beginning of this sentence was a stop and has stopped the task
+         self._early_acted_count: int = 0
+         self._early_attempt_count: int = 0
+         self._last_early_partial_len: int = 0
+@@ -1002,9 +1004,15 @@ class SkydiveAppSession:
+             pass
+ 
+     async def _start_task(self, text: str, *, source: str) -> None:
+-        goal = text.strip()
++        goal = title = text.strip()
+         if not goal:
+             return
++        if source == "voice" and self._stopped_early:
++            self._stopped_early = False
++            goal = goal if means_stop(goal) else self.runtime.not_stopped(goal)
++        if means_stop(goal) and self.runtime.cfg.agent.add_while_running and not self.runtime.takes_words:
++            await self.set_label("Listening" if self.live_on else "Idle")  # nothing to stop
++            return
+         self._watch_paused_by_escape = False
+         self._consecutive_watch_noops = 0
+         if self.runtime.takes_words:
+@@ -1059,7 +1067,7 @@ class SkydiveAppSession:
+         self._task_serial += 1
+         tid = str(self._task_serial)
+         self._active_task_id = tid
+-        rec = {"task_id": tid, "title": goal, "state": "active", "notes": []}
++        rec = {"task_id": tid, "title": title, "state": "active", "notes": []}
+         self._tasks[tid] = rec
+         await self.emit("task.updated", **rec)
+         await self.set_label("Working", detail="Action")
+@@ -1098,6 +1106,12 @@ class SkydiveAppSession:
+                 self._last_partial_text = partial
+                 print(f"[ASR PARTIAL] {asr_ev.elapsed_ms:.0f}ms -> {partial!r}", flush=True)
+                 await self.emit("live.transcript", role="user", text=partial, final=False)
++                if means_stop(partial) and self.runtime.takes_words:
++                    self._stopped_early = True
++                    stopping = asyncio.create_task(self._start_task(partial, source="voice_part"))  # the end of the sentence must not cancel it
++                    self._early_dispatch_tasks.add(stopping)
++                    stopping.add_done_callback(self._early_dispatch_tasks.discard)
++                    return
+ 
+                 cleaned_len = len(partial.strip("。，！？,.!?…~～、 "))
+                 cfg_a = self.runtime.cfg.agent
+@@ -1244,6 +1258,7 @@ class SkydiveAppSession:
+                         self._early_attempt_count = 0
+                         self._last_early_partial_len = 0
+                         self._utterance_emitted_ink = False
++                        self._stopped_early = False
+                         self._cancel_partial_asr()
+                         print(f"[VAD] speech_start prob={ev.speech_prob}", flush=True)
+                         self.runtime.journal.write("speech.start", during=self.runtime._state)
+diff --git a/src/skydive_agent/context/originals.py b/src/skydive_agent/context/originals.py
+index dc9ad8d..3e22378 100644
+--- a/src/skydive_agent/context/originals.py
++++ b/src/skydive_agent/context/originals.py
+@@ -156,6 +156,10 @@ def _list(names: list[str]) -> str:
+     return ", ".join(names[:_SHOWN]) + more
+ 
+ 
++def _moves(moved: dict[Path, Path]) -> list[str]:
++    return [old.name if old.name == new.name else f"{old.name} -> {new.name}" for old, new in moved.items()]
++
++
+ class Originals:
+     """`begin` at the start of a task, `before` and `after` around each command, `summary` at the end."""
+ 
+@@ -288,6 +292,23 @@ class Originals:
+         moved = [f"{n} -> {new.get(k, 0)} {k}" for k, n in old.items() if new.get(k, 0) != n]
+         return f"{path.name} ({', '.join(moved)})" if moved else path.name
+ 
++    def _moved(self, gone: dict[Path, Path | None], new: list[Path]) -> dict[Path, Path]:
++        """Files that only have another place or name now: {old: new}. The same name goes before the same contents alone."""
++        sizes: dict[int, list[Path]] = {}
++        for p in new:
++            if state := _state(p):
++                sizes.setdefault(state.size, []).append(p)
++        found: dict[Path, Path] = {}
++        for same_name in (True, False):
++            for old, copy in gone.items():
++                state = _state(copy) if copy is not None and old not in found else None
++                left = sizes.get(state.size, []) if state is not None else []
++                hit = next((p for p in left if (p.name == old.name or not same_name) and not self._differs(p, copy)), None)
++                if hit is not None:
++                    found[old] = hit
++                    left.remove(hit)
++        return found
++
+     @property
+     def watched(self) -> int:
+         """How many files the last `before` found."""
+@@ -301,17 +322,20 @@ class Originals:
+         other = sorted(p for p, s in self._seen.items() if p not in gone and _state(p) != s
+                        and ((c := self._copies.get((str(p), s))) is None or self._differs(p, c)))
+         self._made.update(p for p in new if p not in self._first)
++        moved = self._moved({p: self._copies.get((str(p), self._seen[p])) for p in gone}, new)
+         for p in [*gone, *other]:
+             if p in self._first:
+                 self.changed[str(p)] = self._first[p]
+         rows = []
+         if other:
+             rows.append("changed: " + _list([self._describe(p, self._copies.get((str(p), self._seen[p]), p)) for p in other]))
+-        if gone:
+-            rows.append("deleted: " + _list([p.name for p in gone]))
+-        if new:
+-            rows.append("new: " + _list([p.name for p in new]))
+-        places = sorted({str(self._first[p].parent) for p in [*gone, *other] if p in self._first})
++        if moved:
++            rows.append("moved or renamed: " + _list(_moves(moved)))
++        if lost := [p.name for p in gone if p not in moved]:
++            rows.append("deleted: " + _list(lost))
++        if made := [p.name for p in new if p not in moved.values()]:
++            rows.append("new: " + _list(made))
++        places = sorted({str(self._first[p].parent) for p in [*gone, *other] if p in self._first and p not in moved})
+         if places:
+             rows.append("As they were at the start of the task: " + _list(places) + ". If something is missing now that should not be, copy it back from there and tell the user.")
+         if untold := [k for k, told in self._not_kept.items() if not told]:
+@@ -323,10 +347,12 @@ class Originals:
+     def summary(self, goal: str) -> str:
+         """One line for the user at the end of a task, in the language of the request. Empty when no file was changed."""
+         changed = {p: c for p, c in self._first.items() if _is_file(p) and self._differs(p, c)}
+-        gone = [p for p in self._first if not _is_file(p)]
+         new = sorted(p for p in self._made if _is_file(p))
+-        words = ("改了：", "删了：", "新建：", "；", "。原件已留。") if _CHINESE.search(goal) else ("Changed: ", "Deleted: ", "New: ", "; ", ". The originals are kept.")
++        moved = self._moved({p: c for p, c in self._first.items() if not _is_file(p)}, new)
++        gone = [p for p in self._first if not _is_file(p) and p not in moved]
++        words, between, end = ((("改了：", "移动或改名：", "删了：", "新建："), "；", "。原件已留。") if _CHINESE.search(goal) else
++                               (("Changed: ", "Moved or renamed: ", "Deleted: ", "New: "), "; ", ". The originals are kept."))
+         parts = [word + _list(names) for word, names in zip(words, (
+-            [self._describe(p, c) for p, c in changed.items()], [p.name for p in gone], [p.name for p in new])) if names]
++            [self._describe(p, c) for p, c in changed.items()], _moves(moved), [p.name for p in gone], [p.name for p in new if p not in moved.values()])) if names]
+         kept = any(_is_file(self._first[p]) for p in [*changed, *gone])
+-        return words[3].join(parts) + (words[4] if kept else "")
++        return between.join(parts) + (end if kept else "")
+diff --git a/src/skydive_agent/llm/client.py b/src/skydive_agent/llm/client.py
+index ef6f9a7..0f4c709 100644
+--- a/src/skydive_agent/llm/client.py
++++ b/src/skydive_agent/llm/client.py
+@@ -24,6 +24,18 @@ import httpx
+ from ..config import LLMConfig, sanitize_api_token, sanitize_ascii_field
+ 
+ 
++class _Patient(httpx.AsyncHTTPTransport):
++    """For an engine on this computer: a connection comes at once or not at all, so one that hangs is tried again instead of ending the task."""
++
++    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
++        request.extensions["timeout"] = {**request.extensions.get("timeout", {}), "connect": 3.0}
++        return await super().handle_async_request(request)
++
++
++def _local_connections() -> dict[str, httpx.AsyncBaseTransport]:
++    return {f"all://{host}": _Patient(retries=3) for host in ("127.0.0.1", "localhost")}
++
++
+ def _ensure_loopback_no_proxy() -> None:
+     """Prevent macOS system proxies (e.g. ClashX/Surge) from intercepting local 127.0.0.1/localhost LLM tunnels."""
+     for key in ("NO_PROXY", "no_proxy"):
+@@ -93,6 +105,7 @@ class UnifiedDualModeLLM:
+         self._owns_client = http_client is None
+         self._client = http_client or httpx.AsyncClient(
+             timeout=httpx.Timeout(cfg.timeout_s, connect=10.0),
++            mounts=_local_connections(),
+         )
+         self.last_usage: dict[str, Any] = {}
+         self.last_ttft_ms: float | None = None
+diff --git a/src/skydive_agent/types.py b/src/skydive_agent/types.py
+index 5fe2a1d..32f901e 100644
+--- a/src/skydive_agent/types.py
++++ b/src/skydive_agent/types.py
+@@ -12,7 +12,7 @@ from typing import Any, Literal
+ from pydantic import BaseModel, Field, model_validator
+ 
+ _SHOWS = re.compile(r"""\s*open_(?:url|app)\s+["'][^"'\n]+["']\s*$""")
+-_SAID = re.compile(r"""\s*say\s+(?P<q>["'])(?P<text>.+?)(?P=q)\s*(?:\n\s*done\b.*)?$""", re.DOTALL)
++_SAID = re.compile(r"""\s*say\s+(?P<q>["'])(?P<text>.+?)(?P=q)\s*(?:\s\s*done\b.*)?$""", re.DOTALL)
+ 
+ 
+ def format_ts(ts: float | None = None) -> str:
+diff --git a/tests/test_command_field.py b/tests/test_command_field.py
+index 7c86d81..1741ae3 100644
+--- a/tests/test_command_field.py
++++ b/tests/test_command_field.py
+@@ -83,3 +83,11 @@ def test_opening_a_page_in_the_command_field_is_left_to_the_screen(tmp_path):
+     assert not d.command and d.next_action_plan == 'Show it.\nopen_url "https://example.com/a b"' and d.should_continue and not d.task_completed
+     _, ran, _ = run(tmp_path, answer("Show it.", 'open_url "https://example.com"'), answer(done=True))
+     assert not ran
++
++
++def test_done_on_the_same_line_is_not_told_to_the_user():
++    from skydive_agent.actions.parser import parse_action_line
++    from skydive_agent.types import ReflectionDecision
++    assert parse_action_line('say "All 5 are in." done "counted"').args["text"] == "All 5 are in."
++    assert parse_action_line('say "He said \\"done\\" today"').args["text"] == 'He said "done" today'
++    assert ReflectionDecision(**answer("", 'say "All 5." done "x"', done=True)).next_action_plan == 'say "All 5."'
+diff --git a/tests/test_local_model.py b/tests/test_local_model.py
+index 3955fd5..5c13c75 100644
+--- a/tests/test_local_model.py
++++ b/tests/test_local_model.py
+@@ -3,6 +3,7 @@ import asyncio
+ import json
+ 
+ import httpx
++import pytest
+ 
+ from skydive_agent.config import LLMConfig
+ from skydive_agent.llm.client import UnifiedDualModeLLM
+@@ -49,3 +50,24 @@ def test_the_second_try_after_an_empty_check_has_the_same_form():
+ def test_a_full_hd_picture_is_not_counted_too_small():
+     assert ScreenFrame(b"", 1920, 1080).estimate_image_tokens() >= 2100
+     assert ScreenFrame(b"", 1280, 720).estimate_image_tokens() == 1536
++
++
++def test_a_connection_to_the_local_engine_that_hangs_once_is_tried_again(monkeypatch):
++    """Seen once in 90 minutes: the engine was idle and healthy, the connection hung for 10 s and the task was over."""
++    import httpcore
++    tried = []
++
++    async def connect(self, host, port, timeout=None, **_):
++        tried.append(timeout)
++        if len(tried) == 1:
++            raise httpcore.ConnectTimeout()
++        raise httpcore.ConnectError("closed")
++    monkeypatch.setattr("httpcore._backends.auto.AutoBackend.connect_tcp", connect)
++
++    async def go():
++        llm = UnifiedDualModeLLM(LLMConfig(base_url="http://127.0.0.1:9/v1"))
++        with pytest.raises(httpx.ConnectError):
++            await llm._client.get("http://127.0.0.1:9/v1/models")
++        await llm.aclose()
++    asyncio.run(go())
++    assert len(tried) == 4 and set(tried) == {3.0}
+diff --git a/tests/test_originals.py b/tests/test_originals.py
+index 56653a0..f9714e0 100644
+--- a/tests/test_originals.py
++++ b/tests/test_originals.py
+@@ -174,3 +174,52 @@ def test_the_model_reads_what_its_command_changed_and_the_user_is_told(tmp_path,
+     asyncio.run(go())
+     assert "6 -> 5 slides" in asked[1]
+     assert said[-1].startswith("ready") and "deck.pptx" in said[-1]
++
++
++COM = "python - <<'EOF'\nimport win32com.client as w\napp = w.GetActiveObject('{}.Application')\n{}\nEOF"
++
++
++@pytest.mark.parametrize(("app", "lines"), [
++    ("Word", "app.ActiveDocument.Close(False)"), ("Word", "d = app.ActiveDocument\nd.Saved = True\nd.Close(0)"), ("Excel", "app.ActiveWorkbook.Close(SaveChanges=False)"),
++    ("PowerPoint", "app.ActivePresentation.Close()"), ("Excel", "app.Quit()"), ("Word", "app.Documents.Open(r'C:\\a.docx').Close(False)")])
++def test_a_document_is_not_closed_without_saving(app, lines):
++    assert "not saved" in check_bash_safety(COM.format(app, lines), platform="win32")
++
++
++@pytest.mark.parametrize(("app", "lines"), [
++    ("PowerPoint", "p = app.ActivePresentation\np.Save()\np.Close()"), ("Word", "app.ActiveDocument.Close(SaveChanges=True)"), ("Word", "app.ActiveDocument.Close(-1)"),
++    ("Word", "d = app.Documents.Open(r'C:\\a.docx', ReadOnly=True)\nprint(d.Name)\nd.Close(False)"), ("Excel", "app.ActiveWorkbook.Save()")])
++def test_closing_after_saving_is_allowed(app, lines):
++    assert check_bash_safety(COM.format(app, lines), platform="win32") is None
++
++
++def test_closing_files_outside_office_is_no_matter():
++    assert check_bash_safety("python - <<'EOF'\nf = open('a.txt')\nf.close()\nEOF", platform="win32") is None
++
++
++def test_a_file_that_only_moved_is_not_told_as_deleted(tmp_path):
++    inbox, keep = tmp_path / "Inbox", Originals(tmp_path / "session", open_documents=list)
++    (inbox / "Day 1").mkdir(parents=True)
++    for n in range(3):
++        (inbox / f"F{n}.txt").write_text(f"text {n}", encoding="utf-8")
++    keep.begin()
++    keep.before(f'move "{inbox}\\*" "{inbox}\\Day 1"')
++    for n in range(2):
++        (inbox / f"F{n}.txt").rename(inbox / "Day 1" / f"F{n}.txt")
++    (inbox / "F2.txt").rename(inbox / "bridge.txt")
++    (inbox / "note.txt").write_text("new", encoding="utf-8")
++    note = keep.after()
++    assert "moved or renamed: F0.txt, F1.txt, F2.txt -> bridge.txt" in note and "new: note.txt" in note and "deleted" not in note
++    said = keep.summary("整理一下")
++    assert "移动或改名：F0.txt, F1.txt, F2.txt -> bridge.txt" in said and "新建：note.txt" in said and "删了" not in said
++
++
++def test_of_two_equal_files_the_one_that_is_gone_is_told_as_deleted(tmp_path):
++    folder, keep = tmp_path / "x", Originals(tmp_path / "session", open_documents=list)
++    folder.mkdir()
++    for name in ("a.txt", "b.txt"):
++        (folder / name).write_text("same", encoding="utf-8")
++    keep.begin()
++    keep.before(f'del "{folder}\\b.txt" "{folder}\\a.txt"')
++    (folder / "b.txt").unlink()
++    assert "deleted: b.txt" in keep.after() and "删了：b.txt" in keep.summary("删掉重复的")
+diff --git a/tests/test_said_meanwhile.py b/tests/test_said_meanwhile.py
+index af7e397..b516fbb 100644
+--- a/tests/test_said_meanwhile.py
++++ b/tests/test_said_meanwhile.py
+@@ -159,3 +159,66 @@ def test_the_old_way_can_be_switched_on(tmp_path):
+         await rt.aclose()
+         return result
+     assert asyncio.run(go())["status"] not in ("added", "stopped")
++
++
++class Ears:
++    """Hears what the "sound" says: the sound is the text itself."""
++    name = "text"
++
++    async def transcribe(self, pcm, _rate):
++        from skydive_agent.audio.asr import ASREvent
++        return ASREvent(text=bytes(pcm).decode(), is_final=True, elapsed_ms=1.0)
++
++    async def aclose(self):
++        pass
++
++
++async def spoken(tmp_path, engine, *steps):
++    """A voice session: each step is (partly heard text or None, whole sentence); the first task is running when the second begins."""
++    from types import SimpleNamespace
++    from unittest.mock import AsyncMock
++
++    from skydive_agent.api.skydive_session import SkydiveAppSession
++    rt = start(tmp_path, engine)
++    rt.asr, events = Ears(), []
++    session = SkydiveAppSession(None, rt)
++    session.emit, session.live_on = AsyncMock(), True
++    session.runtime.vad = SimpleNamespace(in_speech=False, reset=lambda: None, backend_name="text")
++    session.runtime._frame_provider = None
++    session.runtime.on_event(lambda e: events.append((e.type, e.data.get("goal") or e.data.get("text"))))
++    for part, whole in steps:
++        session._stopped_early = False
++        if part:
++            session.runtime.vad.in_speech = True
++            session._spawn_partial_asr_job(part.encode(), session._utterance_gen)
++            await asyncio.sleep(0.4)
++            events.append(("after part", session.runtime.is_idle))
++            session.runtime.vad.in_speech = False
++        session._spawn_asr_job(whole.encode())
++        await asyncio.sleep(0.9)  # a session that carries nothing out waits 0.4 s for a picture first
++    end = time.monotonic() + 8
++    while not session.runtime.is_idle and time.monotonic() < end:
++        await asyncio.sleep(0.05)
++    await session.runtime.aclose()
++    return events
++
++
++SLOW = f'"{sys.executable}" -c "import time; time.sleep(4)"'
++
++
++def test_stop_works_before_the_sentence_is_over(tmp_path):
++    events = asyncio.run(spoken(tmp_path, Engine([answer("", SLOW), answer(done=True)]), (None, "整理账单"), ("停", "停。")))
++    assert ("after part", True) in events and [k for k, _ in events].count("task.started") == 1
++
++
++def test_a_stop_that_was_only_the_beginning_of_a_sentence_loses_nothing(tmp_path):
++    engine = Engine([answer("", SLOW), answer(done=True)])
++    events = asyncio.run(spoken(tmp_path, engine, (None, "整理账单"), ("等一下", "等一下再发给他，先存好")))
++    assert ("after part", True) in events
++    assert "整理账单" in engine.fast_asked[-1] and "等一下再发给他，先存好" in engine.fast_asked[-1]
++
++
++def test_stop_when_nothing_runs_starts_nothing(tmp_path):
++    engine = Engine([answer(done=True)])
++    events = asyncio.run(spoken(tmp_path, engine, (None, "停。"), ("等一下", "等一下")))
++    assert not engine.fast_asked and "task.started" not in [k for k, _ in events]

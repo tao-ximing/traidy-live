@@ -21,6 +21,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 from starlette.routing import Route, WebSocketRoute
@@ -33,6 +34,8 @@ from ..config import AppConfig, sanitize_ascii_field
 from ..context.history_store import HistoryStore
 from ..llm.realtime_bridge import resolve_realtime_provider
 from .console_ui import CONSOLE_HTML
+from .brains import Brain, read_brains
+from .own_pages import OwnPagesOnly
 from .skydive_session import SkydiveAppSession
 
 _SAFE_SID_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -304,6 +307,45 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             asyncio.create_task(_safe_prewarm(rt.asr))
         return await get_config(req)
 
+    brains: dict[str, Brain] = {}
+    in_use: dict[str, str | None] = {"name": None}
+
+    def shown_brains() -> dict[str, Any]:
+        return {"brains": [b.shown() for b in brains.values()], "now": in_use["name"]}
+
+    def all_runtimes() -> list[SkyDiveRuntime]:
+        return [rt, *sessions._sessions.values(), *(s.runtime for s in sessions._app_sessions.values())]
+
+    async def get_brains(_req: Request) -> JSONResponse:
+        return JSONResponse(shown_brains())
+
+    async def use_brain(req: Request) -> JSONResponse:
+        """{"brains": [...]} at the start, {"use": name} to switch. The model that is asked a question now still answers it."""
+        try:
+            body = await req.json()
+            given = read_brains(body["brains"]) if "brains" in body else brains
+            name = body.get("use")
+            if name is not None and name not in given:
+                raise ValueError(f"no such model here: {name}")
+        except (ValueError, TypeError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        if given is not brains:
+            brains.clear()
+            brains.update(given)
+            for r in all_runtimes():
+                r.cfg.llm.other_keys = tuple(b.api_key for b in given.values() if b.api_key)
+        if name is not None and (name != in_use["name"] or given is not brains):
+            brain = brains[name]
+            while waiting := [r for r in all_runtimes() if not r.ready_for(brain)]:
+                for r in waiting:
+                    await r.let_go(brain)
+            for r in all_runtimes():
+                r.use_brain(brain)
+            in_use["name"] = name
+            for sess in list(sessions._app_sessions.values()):
+                await sess.emit("brain.used", **brain.shown())
+        return await get_brains(req)
+
     async def list_sessions(_req: Request) -> JSONResponse:
         return JSONResponse({"sessions": sessions.list_sessions(), "count": sessions.active_count()})
 
@@ -473,6 +515,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
 
     async def skydive_session_ws(ws: WebSocket) -> None:
         session = SkydiveAppSession(ws, rt)
+        session.brains = shown_brains() if brains else {}
         sessions.register_app_session(session)
         try:
             await session.run()
@@ -600,6 +643,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             Route("/v1/device/screenshot.jpg", device_screenshot, methods=["GET"]),
             Route("/v1/config", get_config, methods=["GET"]),
             Route("/v1/config", update_config, methods=["POST"]),
+            Route("/v1/brains", get_brains, methods=["GET"]),
+            Route("/v1/brains", use_brain, methods=["POST"]),
             Route("/v1/sessions", list_sessions, methods=["GET"]),
             Route("/v1/sessions/{session_id}", delete_session, methods=["DELETE"]),
             Route("/v1/context", context_stats, methods=["GET"]),
@@ -612,6 +657,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             WebSocketRoute("/v1/stream", stream_ws),
             WebSocketRoute("/v1/session", skydive_session_ws),
         ],
+        middleware=[Middleware(OwnPagesOnly)],
         lifespan=lifespan,
     )
     app.state.runtime = rt

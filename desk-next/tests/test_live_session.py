@@ -95,8 +95,8 @@ def test_words_interrupt_and_the_new_reply_has_read_them():
 
     core.during = say
     events = list(s.act(50))
-    assert dict(revised=1) in events
-    after = events[events.index(dict(revised=1)) :]
+    assert dict(revised=1, said=1) in events
+    after = events[events.index(dict(revised=1, said=1)) :]
     assert text(after) == "click right"
     assert "no, right" in core.seen[1]
     assert events[-1]["revisions"] == 1
@@ -175,3 +175,32 @@ def test_whole_messages_are_appended_and_read_with_the_action():
     list(s.act(50))
     list(s.act(50, history=[("assistant", ["ran"]), ("user", ["next", b"a", b"b"])]))
     assert core.reread == 0 and "aran" in core.seen[1] and len(s.images()) == 3
+
+
+def test_words_are_left_for_the_answer_being_written_and_for_nothing_else():
+    core, s = make(words("click left"), words("click right"))
+    assert s.leave(Observation("too early")) is None and s.pending == []
+    left = []
+    core.during = lambda n: n == 3 and not left and left.append(s.leave(Observation("no, right", interrupts=True)))
+    s.push(Observation("go"))
+    events = list(s.act(50))
+    assert left[0]["queued"] and dict(revised=1, said=1) in events and text(events).endswith("click right")
+    assert s.leave(Observation("too late")) is None and s.pending == []
+
+
+def test_a_push_for_a_running_answer_does_not_wait_for_a_turn(monkeypatch):
+    import live_session
+
+    _, s = make()
+    monkeypatch.setitem(live_session.sessions, "a" * 32, s)
+    said, turns = [], []
+
+    class Handler:
+        def _json(self, code, body):
+            said.append(body)
+
+    ask = {"live_session": "a" * 32, "op": "push", "text": "right", "interrupts": True, "while_writing": True}
+    live_session.serve(Handler(), ask, lambda: turns.append(1))
+    s.writing = True
+    live_session.serve(Handler(), ask, lambda: turns.append(1))
+    assert [b["queued"] for b in said] == [False, True] and turns == [] and len(s.pending) == 1

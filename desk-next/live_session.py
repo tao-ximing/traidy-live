@@ -133,6 +133,14 @@ class Session:
             ms=(perf_counter() - start) * 1000,
         )
 
+    def leave(self, new: Observation) -> dict | None:
+        """Leave an observation for the answer that is being written. None: nothing is being written, and nothing was left."""
+        with self.guard:
+            if not self.writing:
+                return None
+            self._queue(new)
+            return dict(queued=True, tokens=len(self.ids()))
+
     def extend(self, history: list[tuple[str, list[str | bytes]]]) -> None:
         """Append finished messages as they are, unread: the action that follows reads them in one go."""
         with self.engine:
@@ -282,9 +290,10 @@ class Session:
             with self.guard:  # words that came after the last token still count; later ones wait for a new reply
                 again = interrupt.is_set() and not self.stop.is_set() and not last
                 self.writing = again
+                said = sum(o.interrupts for o in self.pending)
             if not again:
                 break
-            yield dict(revised=revision + 1)
+            yield dict(revised=revision + 1, said=said)
         yield dict(
             done=True,
             stopped=self.stop.is_set(),
@@ -527,6 +536,10 @@ def serve(handler: Any, req: dict, take_turn: Callable[[], None]) -> None:
         return handler._json(200, dict(ok=gone is not None))
     if op == "push":
         session, new = find(key), observation(req)
+        # Before asking for a turn: with one slot it comes only when the answer these words are for is finished.
+        left = session.leave(new)
+        if left or req.get("while_writing"):
+            return handler._json(200, left or dict(queued=False))
         with session.door:
             if not session.flowing:  # an open stream already holds the turn: only leave it there
                 take_turn()

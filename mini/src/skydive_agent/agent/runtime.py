@@ -51,11 +51,12 @@ from ..context.history_store import HistoryStore, parse_recall_directive
 from ..context.journal import Journal, cost, describe, on_this_computer, tokens
 from ..context.memory import SharedKVCacheMemory32K
 from ..context.originals import Originals, office_documents
-from ..llm.client import DualModeLLM, UnifiedDualModeLLM
+from ..llm.client import Cut, DualModeLLM
+from ..llm.live import LiveLLM
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
 from .prompts import build_system_prompt
 from .reflector import PostActionReflector
-from .said import MORE, Said, means_go_on, means_stop, not_stopped, taken_up_again
+from .said import MORE, Said, answer_in, just_said, means_go_on, means_stop, not_stopped, taken_up_again
 
 EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
 _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
@@ -94,12 +95,13 @@ class SkyDiveRuntime:
             self.history = HistoryStore(self.cfg.context.runs_dir)
         self._owns_llm = llm is None
         self._owns_asr = asr is None
-        self.llm: DualModeLLM = llm or UnifiedDualModeLLM(self.cfg.llm, session_id=self.history.session_id)
+        self.llm: DualModeLLM = llm or LiveLLM(self.cfg.llm, session_id=self.history.session_id)
         self.asr: FastASR = asr or make_asr(self.cfg.asr)
         self._custom_executor = executor is not None
         self.executor: ActionExecutor = executor or self._build_default_executor()
         self.vad: StreamingVAD = make_vad(self.cfg.vad)
         self.memory = SharedKVCacheMemory32K(build_system_prompt(self._resolved_target()), self.cfg.context)
+        self.history.shown_from = self.cfg.context.history_from
         self.journal = Journal(self.history.session_dir / "journal.jsonl", secrets=self._secrets)
         self.journal.write("session.start", **describe(self.cfg), system_prompt=build_system_prompt(self._resolved_target()))
         self.originals = Originals(self.history.session_dir, open_documents=(lambda: []) if self.cfg.agent.dry_run else office_documents)
@@ -110,6 +112,7 @@ class SkyDiveRuntime:
         self._closing = False  # the running task is over and only tells its result: it takes no more words
         self._told = False  # has the user heard anything since they last spoke or a command last ran?
         self._stopped_goal: str | None = None  # what "go on" means
+        self._reading: asyncio.Task[ScreenFrame | None] | None = None  # the screen, read while the user is still speaking
         self._asked: dict[str, Any] = {}  # which step and picture the running model call is about
         if hasattr(self.llm, "on_call"):
             self.llm.on_call = self._note_call
@@ -384,7 +387,7 @@ class SkyDiveRuntime:
 
     def _secrets(self) -> list[str]:
         llm = self.cfg.llm
-        return [k for k in (llm.api_key(), llm.fallback_api_key_value, self.cfg.asr.api_key()) if k]
+        return [k for k in (llm.api_key(), llm.fallback_api_key_value, self.cfg.asr.api_key(), *llm.other_keys) if k]
 
     def _about_to_ask(self, step: int, frame: ScreenFrame | None) -> None:
         self._asked = {"step": step}
@@ -724,6 +727,58 @@ class SkyDiveRuntime:
         elif not self.is_idle:
             await self.stop_current(reason="superseded_by_new_input")
 
+    def _on_the_way(self) -> list[asyncio.Task[Any]]:
+        """Requests in the background that hold the conversation as it was."""
+        return [t for t in (self._reading, self._prefill_task) if t is not None and not t.done()]
+
+    def ready_for(self, brain: Any) -> bool:
+        return not self._on_the_way() and (self.is_idle or not brain.away)
+
+    async def let_go(self, brain: Any) -> None:
+        """Before a switch. Sessions share their settings: with the address changed first, what is under way would go to the new model."""
+        if brain.away and not self.is_idle:
+            await self.stop_current(reason="brain_changed")
+        tasks = self._on_the_way()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    def use_brain(self, brain: Any) -> None:
+        """Another model answers from the next question on (api/brains.py). One on another computer starts afresh: what was said
+        and shown before is not handed to it. Every runtime must be `ready_for` it."""
+        for llm in (self.cfg.llm, getattr(self.llm, "cfg", self.cfg.llm)):
+            llm.dialect, llm.base_url, llm.model = brain.dialect, brain.base_url.rstrip("/"), brain.model
+            llm.api_key_value, llm.api_key_cleared = brain.api_key, not brain.api_key
+        if hasattr(self.llm, "_dedup_checked"):
+            self.llm._dedup_checked, self.llm._dedup_enabled = False, False
+            self.llm._uploaded_img_keys.clear()
+        self._server_len_checked = False
+        self.cfg.context.history_from = self.history.shown_from = time.time() if brain.away else 0.0
+        if brain.away:
+            self.memory.clear()
+            self._stopped_goal, self._reading, self._last_reflection = None, None, None
+        self.journal.write("brain.used", **brain.shown())
+
+    def read_ahead(self) -> None:
+        """The user begins to speak. A model whose conversation stays open reads the screen until the sentence is over."""
+        if self.is_idle and getattr(self.llm, "reads_ahead", False) and (self._reading is None or self._reading.done()):
+            self._reading = asyncio.create_task(self._read_screen())
+
+    async def _read_screen(self) -> ScreenFrame | None:
+        frame = await asyncio.to_thread(self._capture_if_enabled, "speaking")
+        return frame if frame is not None and await self.llm.read_ahead(self.memory.messages(), frame.jpeg_bytes) else None
+
+    async def _screen_read_ahead(self) -> ScreenFrame | None:
+        """The picture the model has read already, if the screen still looks like it."""
+        reading, self._reading = self._reading, None
+        if reading is None or self._frame_provider is None:
+            return None
+        frame = (await asyncio.gather(reading, return_exceptions=True))[0]
+        if not isinstance(frame, ScreenFrame):
+            return None
+        now = await asyncio.to_thread(self._frame_provider, self._frame_seq + 1)
+        return frame if now is not None and self._visual_diff_ratio(frame.jpeg_bytes, now.jpeg_bytes) < 0.015 else None
+
     async def _while_running(self, text: str, source: str) -> dict[str, Any]:
         """A sentence during a task: stop it or make the sentence part of it."""
         if means_stop(text):
@@ -731,7 +786,9 @@ class SkyDiveRuntime:
             return {"status": "stopped", "goal": text}
         self._said.add(text)
         self.history.log_user_input(text, source=source)
-        await self._emit("input.added", source=source, text=text, goal=self._current_goal)
+        take_in = getattr(self.llm, "take_in", None)  # into the answer that is being written, or else the next question has it
+        taken = take_in is not None and await take_in(just_said(text))
+        await self._emit("input.added", source=source, text=text, goal=self._current_goal, at_once=taken)
         self._resume_event.set()
         self._live_speech_event.set()  # ends a `wait`
         self._live_stream_event.set()
@@ -1136,6 +1193,8 @@ class SkyDiveRuntime:
                 or (time.time() - self._latest_frame.ts) >= 3.0
             )
             initial_frame = self._latest_frame if not fresh_needed else await asyncio.to_thread(self._capture_if_enabled, "initial")
+        elif source == "voice" and (ahead := await self._screen_read_ahead()) is not None:
+            initial_frame = ahead
         elif self._frame_provider is not None or self.cfg.agent.auto_capture_screen or self._latest_frame is None:
             # If the user just had a fresh frame recorded (< 2.0s ago, e.g. from partial speech or live stream)
             # and the screen has NOT visually changed, reuse it to hit 100% KV cache without re-uploading a 200KB JPEG.
@@ -1211,7 +1270,7 @@ class SkyDiveRuntime:
                     return f"Coordinates: normalized 0..1000.\n{self._elsewhere()}"
 
                 if step == 1 and instant_clear:
-                    fast_user_text = f"[MODE: FAST_ACTION]\nUser request ({source}): {goal}"
+                    fast_user_text = f"[MODE: FAST_ACTION]\nUser request ({source}): {goal}\n{answer_in(goal)}"
                 elif step == 1 and early_partial:
                     attach_frame = initial_frame
                     pin_turn = False
@@ -1251,14 +1310,14 @@ class SkyDiveRuntime:
                     self._initial_frame_recorded = True
                     frame_info = (
                         f"Initial screenshot seq={attach_frame.seq} captured at {attach_frame.ts_str} "
-                        f"(archived in {self.history.history_path})."
+                        f"(archived in {self.history.told_path})."
                         if attach_frame is not None
-                        else f"History archived in {self.history.history_path}."
+                        else f"History archived in {self.history.told_path}."
                     )
                     fast_user_text = (
                         f"[MODE: FAST_ACTION]\n"
                         f"Timestamp: {format_ts()}\n"
-                        f"User request ({source}): {goal}\n"
+                        f"User request ({source}): {goal}\n{answer_in(goal)}\n"
                         f"{frame_info}\n"
                         f"{_res_note(attach_frame)}"
                         f"Step: {step}/{self.cfg.agent.max_steps_per_task}\n"
@@ -1269,7 +1328,7 @@ class SkyDiveRuntime:
                     fast_user_text = (
                         f"[MODE: FAST_ACTION]\n"
                         f"Timestamp: {format_ts()}\n"
-                        f"New user request ({source}): {goal}\n"
+                        f"New user request ({source}): {goal}\n{answer_in(goal)}\n"
                         f"{_res_note(attach_frame)}"
                         f"Step: {step}/{self.cfg.agent.max_steps_per_task}\n"
                         + _FAST_OUTPUT
@@ -1310,7 +1369,7 @@ class SkyDiveRuntime:
                     fast_user_text = (
                         f"[MODE: FAST_ACTION]\n"
                         f"Timestamp: {format_ts()}\n"
-                        f"Goal: {self._said.with_goal(goal)}\n"
+                        f"Goal: {self._said.asked(goal)}\n"
                         f"{_res_note(res_frame)}"
                         f"Step: {step}/{self.cfg.agent.max_steps_per_task} (fast {burst_steps}/{self.cfg.agent.fast_burst_max_steps})\n"
                         f"Previous action: {pending_fast_summary}\n"
@@ -1349,7 +1408,7 @@ class SkyDiveRuntime:
                         self._live_stream_notes.clear()
                     self._live_speech_event.clear()
                     recall_block = (
-                        f"\nRecalled excerpts from {self.history.history_path}:\n{recalled_history}\n"
+                        f"\nRecalled excerpts from {self.history.told_path}:\n{recalled_history}\n"
                         if recalled_history
                         else "\n"
                     )
@@ -1357,7 +1416,7 @@ class SkyDiveRuntime:
                     fast_user_text = (
                         f"[MODE: FAST_ACTION]\n"
                         f"Timestamp: {format_ts()}\n"
-                        f"Goal: {self._said.with_goal(goal)}\n"
+                        f"Goal: {self._said.asked(goal)}\n"
                         f"{_res_note(res_frame)}"
                         f"Step: {step}/{self.cfg.agent.max_steps_per_task}\n"
                         f"{think_update_note}"
@@ -1403,13 +1462,14 @@ class SkyDiveRuntime:
                 parser = LineActionParser()
                 raw_chunks: list[str] = []
                 step_results: list[ActionResult] = []
-                cmd_queue: asyncio.Queue[ActionCommand | None] = asyncio.Queue()
+                cmd_queue: asyncio.Queue[tuple[ActionCommand, int] | None] = asyncio.Queue()  # and how many sentences it was chosen with
 
                 async def executor_worker() -> None:
                     while True:
-                        cmd = await cmd_queue.get()
-                        if cmd is None:
+                        item = await cmd_queue.get()
+                        if item is None:
                             return
+                        cmd, words_known = item
                         while not self._resume_event.is_set():
                             try:
                                 await asyncio.wait_for(self._resume_event.wait(), timeout=6.0)
@@ -1418,7 +1478,7 @@ class SkyDiveRuntime:
                                     self._resume_event.set()
                         if self._cancel_event.is_set():
                             continue
-                        if len(self._said) > words_then and cmd.verb.lower() not in ("say", "noop", "done", "escalate", "wait"):
+                        if len(self._said) > words_known and cmd.verb.lower() not in ("say", "noop", "done", "escalate", "wait"):
                             # Chosen before the user's last sentence: it may be just what that corrects.
                             step_results.append(ActionResult(command=cmd, ok=False, error=_UNDONE))
                             continue
@@ -1475,17 +1535,22 @@ class SkyDiveRuntime:
                 try:
                     if step == 1 and instant_clear:
                         raw_chunks.append(instant_clear.raw)
-                        cmd_queue.put_nowait(instant_clear)
+                        cmd_queue.put_nowait((instant_clear, words_then))
                     else:
                         async for delta in self.llm.stream_fast_action(action_messages):
                             if self._cancel_event.is_set():
                                 break
                             raw_chunks.append(delta)
+                            if isinstance(delta, Cut):  # what follows was chosen with the user's last sentence
+                                parser = LineActionParser()
+                                self._said.heard(delta.count)
+                                words_then += delta.count
+                                continue
                             for cmd in parser.feed(delta):
-                                cmd_queue.put_nowait(cmd)
+                                cmd_queue.put_nowait((cmd, words_then))
                         if not self._cancel_event.is_set():
                             for cmd in parser.flush():
-                                cmd_queue.put_nowait(cmd)
+                                cmd_queue.put_nowait((cmd, words_then))
                     cmd_queue.put_nowait(None)
                     await worker
                 except BaseException:
@@ -1816,17 +1881,18 @@ class SkyDiveRuntime:
                     await self._emit("reflection.started", step=step)
                     self._about_to_ask(step, post_frame)
                     report = await self.reflector.evaluate(
-                        goal=self._said.with_goal(goal),
+                        goal=self._said.asked(goal),
                         step=step,
                         action_results=burst_action_results,
                         memory=self.memory,
                         post_action_frame=post_frame,
-                        history_path=str(self.history.history_path),
+                        history_path=self.history.told_path,
                         loop_note=loop_note,
                         frame_warning="\n".join(filter(None, [post_action_stale_note, self._elsewhere()])),
                         history_bounds=self.history.time_bounds(),
                         session_index=self.history.session_index(),
                     )
+                    self._said.heard(report.taken)
                     burst_action_results = []
                     burst_steps = 0
                     recent_signatures.clear()
@@ -1881,11 +1947,11 @@ class SkyDiveRuntime:
                                 attached_frames=len(recalled.frames),
                             )
                             report = await self.reflector.evaluate_with_recall(
-                                goal=self._said.with_goal(goal),
+                                goal=self._said.asked(goal),
                                 step=step,
                                 memory=self.memory,
                                 recalled=recalled,
-                                history_path=str(self.history.history_path),
+                                history_path=self.history.told_path,
                                 recall_index=tool_rounds,
                             )
                         else:
@@ -1911,13 +1977,14 @@ class SkyDiveRuntime:
                                 elapsed_ms=round(bash_res.elapsed_ms, 1),
                             )
                             report = await self.reflector.evaluate_with_bash(
-                                goal=self._said.with_goal(goal),
+                                goal=self._said.asked(goal),
                                 step=step,
                                 memory=self.memory,
                                 bash_result=bash_res,
                                 tool_index=tool_rounds,
                                 frame=await self._picture_of(bash_res, step),
                             )
+                        self._said.heard(report.taken)
                         if report.evicted_before_call:
                             st = self.memory.stats()
                             self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])

@@ -1,6 +1,6 @@
 # traidy-live
 
-用语音指挥 Windows 电脑：说一句话，它用命令、鼠标和键盘把事情做完。听、想、做都在本机，屏幕和声音不出这台电脑。
+用语音指挥 Windows 电脑：说一句话，它用命令、鼠标和键盘把事情做完。默认听、想、做都在本机，屏幕和声音不出这台电脑；也可以在小条上换成云端模型，那时截图和文字会发给它的服务商（声音始终在本机转成文字）。
 
 现在的主线是 `desk-next/mini_voice.cmd`：以 [MiniSkydive](https://github.com/MiG-NJU/MiniSkydive) 为底子，换成本地的 Qwen4 和我们自己的听写。文件、文档、表格、幻灯片和代码先用命令做，只有屏幕才能做的事才动鼠标键盘。
 
@@ -23,6 +23,7 @@
 ## 启动
 
 - **语音操作电脑**：双击 `desk-next/mini_voice.cmd`。说“停”或“等一下”就停，说“继续”接着做，按 Esc 也停；关掉小条就全部结束。
+- **换模型**：点小条上的模型名字，随时换。橙色表示截图会发出去；换到云端模型时从空对话开始，之前说过的和看过的不会带过去。云端的只在有 key（环境变量 `DEEPSEEK_API_KEY`、`GEMINI_API_KEY`）时出现。启动时直接指定：`mini_voice.cmd --brain qwen-live`，名字见 `desk-next/brains.py`。
 - 旧的精简外壳：双击 `desk-next/live_desktop.cmd`
 - MiniSkydive 加 DeepSeek（**整个屏幕会发给 DeepSeek**）：在 Git Bash 里运行 `desk-next/sky_app.sh`，需要 `DEEPSEEK_API_KEY`
 

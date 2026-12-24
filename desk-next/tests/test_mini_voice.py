@@ -7,6 +7,7 @@ from types import SimpleNamespace as N
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import brains  # noqa: E402
 import mini_serve  # noqa: E402
 import mini_voice  # noqa: E402
 
@@ -67,3 +68,16 @@ def test_the_check_of_the_shell_itself_comes_first():
     bash = N(check_bash_safety=lambda command, **_: "own" if command == "x" else None)
     mini_serve.guard_commands(bash)
     assert bash.check_bash_safety("x") == "own" and bash.check_bash_safety("cmdkey /list") and bash.check_bash_safety("dir") is None
+
+
+def test_a_cloud_model_is_offered_only_with_its_key():
+    here = brains.offered("http://127.0.0.1:5", "qwen4-basalt", {})
+    assert [b["name"] for b in here] == ["qwen", "qwen-live"] and here[0]["base_url"] == "http://127.0.0.1:5/v1" and "api_key" not in here[0]
+    more = brains.offered("http://127.0.0.1:5", "q", {"GEMINI_API_KEY": "k", "DEEPSEEK_API_KEY": " "})
+    assert [b["name"] for b in more] == ["qwen", "qwen-live", "gemini", "gemini-lite"] and more[2]["api_key"] == "k"
+    assert brains.DEFAULT in brains.NAMES and all(b["base_url"].startswith("https://") for b in more[2:])
+
+
+def test_the_shell_knows_every_dialect_that_is_offered():
+    known = (mini_voice.MINI / "src/skydive_agent/llm/dialects.py").read_text(encoding="utf-8")
+    assert all(f'"{b["dialect"]}": Dialect(' in known for b in brains.offered("x", "m", {"GEMINI_API_KEY": "k", "DEEPSEEK_API_KEY": "k"}))

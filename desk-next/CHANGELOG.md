@@ -315,3 +315,22 @@ Every change to ../mini is a patch of its own in ../desk/mini-patches. ARCHITECT
 - Fixed: `python - <<'EOF'` works on Windows. A stopped command is ended together with what it started.
 - Tests of the hard set: a result was answered with "Nobody else can answer…" as if it were a question (5 times in 3 tasks); the fence took the `e:` in `except X as e:` for a drive. Both corrected, so results before and after are not strictly the same test.
 - Added: mini_voice.cmd (mini_voice.py, mini_serve.py), the voice session with the local Qwen4. Clicks, keys and commands are kept away from private programs, passwords, accounts and disks; whole folders are only deleted into the recycle bin.
+
+## v0.35 · the user's words and its answers side by side
+- Changed: words and answers shared one caption, so an answer covered what the user had said. Now two columns above the bar, left the user, right the agent with its steps and state; nothing said disappears.
+- Format: new message `agent.doing` {what, text} from the server to the window (in journal.jsonl as `window.agent.doing`).
+- Measured, not changed: where the time goes (ARCHITECTURE.md, v0.34). A step takes 0.59 s with nothing new to see and 2.96 s with a new picture.
+- Known and left: a Chinese sentence can appear in English while it is being spoken (4 of 74); the whole sentence was Chinese each time. The recognizer guesses the language from very short sound and keeps to it until a pause. Five ways of handling it were compared on made-up voices; none of them failed there, so it does not show which is best.
+- Fixed: it answered in Chinese although the user spoke English throughout. Nothing told it the language, and at every start it reads its last talks, which were Chinese. Now the program names the language of the last words next to them (mini: said.py `answer_in`). Wrong language on the local model, 16 sentences: before 9, a rule in the system prompt 7, a general rule next to the words 1, the language named there 0.
+- Third voice session, English, 29 clicks: two went to the wrong window (it aimed at a button of Antigravity while Chrome lay in front), "Connect" was pressed twice.
+- Corrected: the "1.5 s from the last word to the first reaction" told before was counted from the end the program declares, 1 s after the last word. It is about 2.6 s.
+
+## v0.36 · one shell, five models, a switch
+- Added: the model is chosen with a button on the bar, at any time, or with `mini_voice.cmd --brain NAME`: Qwen4, Qwen4 with an open conversation, DeepSeek, Gemini Helium, Gemini 3.5 Flash-Lite. What they want differently is in one table (mini: llm/dialects.py); the shell is the same.
+- Added: Qwen4 with a conversation that stays open in the engine is connected to the present shell (before: only to the old copy). It reads the screen while the user is speaking.
+- Changed: a sentence said while an answer is being written goes into that answer, with every model. Before, it waited for the next question, and the answer was thrown away afterwards.
+- Changed: a check in the wrong form is asked for once more. DeepSeek sometimes wrote a tool call of its own instead; that ended 3 of 10 tasks in an earlier trial.
+- Boundary: choosing a cloud model empties the conversation, hides everything recorded before, and tells it no path with the user's name. Keys stay in the server's memory.
+- Fixed: the local server took orders from any website open in a browser (its port is random, so it had to be found first). Requests from other pages are refused now.
+- Format: `POST /v1/brains`, messages `session.brains` and `brain.used`; in journal.jsonl `input.added` has `at_once`.
+- Measured: table in ARCHITECTURE.md (v0.36). The open conversation saves 1.1 s at the start of a task, nothing inside one.

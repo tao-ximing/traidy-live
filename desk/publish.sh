@@ -1,5 +1,5 @@
 #!/bin/bash
-# publish.sh CLONE: fills CLONE (a clone of github.com/tao-ximing/traidy-live) with what is committed in desk-next, desk-agent and mini,
+# publish.sh CLONE: fills CLONE (a clone of github.com/tao-ximing/traidy-live, made with `git clone -c core.autocrlf=false`) with what is committed in desk-next, desk-agent and mini,
 # and with desk and README.md as they are. Replaces everything in it. Look at `git status` there, then commit and push yourself.
 set -eu; cd "$(dirname "$0")/.."; TOP=$PWD; OUT=$(cd "$1" && pwd)
 git -C "$OUT" remote get-url origin | grep -q "tao-ximing/traidy-live" || { echo "$OUT is not a clone of the GitHub repository"; exit 1; }

@@ -4,7 +4,7 @@ Four ways in, all on Windows:
 
 | Start | What it is | Who decides | Leaves this computer |
 |---|---|---|---|
-| mini_voice.cmd | our MiniSkydive (../mini) with our own ears (v0.34) | local Qwen4 on Basalt | nothing |
+| mini_voice.cmd | our MiniSkydive (../mini) with our own ears (v0.34, v0.36) | one of five, switched on the bar; the local Qwen4 to begin with | nothing with Qwen4; with a cloud model the screenshots and words since it was chosen |
 | live_desktop.cmd | the lean shell (v0.27 to v0.33) | local Qwen4 on Basalt | nothing |
 | sky_app.sh | the newest MiniSkydive with our own ears | DeepSeek | the whole screen, the recognized words |
 | night/hard/ | the hard evaluation, 50 tasks | either of them | as above |
@@ -106,7 +106,7 @@ After an action, the next message to the model carries one record made by progra
 - hard_run.py `... quick old`: the shell of v0.32 (copy in runtime/hard/old_v032) under the same boundaries and the same rule for answering: who stops while speaking is answered, twice at most.
 
 ## v0.34 - our MiniSkydive: commands first
-../mini is a copy of the newest MiniSkydive (upstream 71742ef, branch traidy). The original in ../miniskydive-latest stays unchanged. All changes together are one commit on that branch; ../desk/mini-patches holds them one by one, in order, and `git apply -R` takes one back.
+../mini is a copy of the newest MiniSkydive (upstream 71742ef, branch traidy). The original in ../miniskydive-latest stays unchanged. All changes are commits on that branch; ../desk/mini-patches holds them one by one, in order, and `git apply -R` takes one back.
 
 ```
 words -> runtime.submit_text -> fast call (action lines) --escalate--> check (JSON) --command--> run_safe_bash --output, changes--> check ...
@@ -126,6 +126,85 @@ words -> runtime.submit_text -> fast call (action lines) --escalate--> check (JS
 
 mini_voice.py starts, in this order, the server with our ears (mini_serve.py, a free port), the engine (window 65536), and MiniSkydive's bar; ✕ on the bar ends all of it. mini_serve.py checks every click and key against ../desk-agent/protect.py: chats, mail, notes, the AI apps and terminals are not operated, browsers and Steam are. Commands are checked by their words only (`forbidden`): the files of private programs, passwords and browser profiles, disks, accounts, protection, and deleting whole folders for good. A script that puts such a path together is not caught. Everything is in runtime/voice.
 
+**Window.** Above the bar stand two columns (mini: talk_panel.py): left every sentence of the user, the unfinished one in blue until its whole text replaces it; right the answers, in grey the steps (click, command, plan, failure), and the state in the heading. Messages: `live.transcript` {text, final} -> left; `say`, `error` -> right; `agent.doing` {what: action, command, plan or failed; text} -> right, grey; `computer.label.updated` -> heading. No model is asked for any of it. The mouse goes through the columns and no screenshot contains them, so the model and protect.py see the window behind; that is why they are scrolled with the wheel over the bar. Without tkinter or outside Windows, words and answers are captions as before.
+
+### One shell, several models (v0.36)
+The shell is the same for every model. What a model wants differently stands in one entry of `mini/src/skydive_agent/llm/dialects.py`; the list of models is `brains.py`.
+
+```
+                        +-- qwen4         ordinary requests to the local engine
+shell -> client.py -----+-- qwen4_live    one conversation that stays open in the engine (live.py -> stream_server.py, live_session.py)
+ (one message list)     +-- deepseek_api  DeepSeek's own service
+                        +-- gemini, gemini_1000   Google's service; _1000: places in thousandths (thousandths.py)
+```
+
+| Dialect | Thinking off for an action | A little thinking for a check | Form of a check | Places |
+|---|---|---|---|---|
+| qwen4, qwen4_live | `chat_template_kwargs.enable_thinking: false` | the same switch, effort `low` | held to a schema | pixels |
+| deepseek_api | `thinking: disabled` | `thinking: enabled`, effort `low` | JSON only; a wrong form is asked for once more | pixels |
+| gemini | cannot be switched off: effort `minimal`, or `low` where the model refuses that | effort `low` | held to a schema | pixels |
+| gemini_1000 | as above | as above | as above | thousandths of the picture |
+
+- **Switch.** The launcher gives the server the list with `POST /v1/brains {brains, use}`; keys stay in the server's memory and are in no answer, no log and no environment of a command. The button on the bar sends `{use: name}`. Events: `session.brains` {brains, now} when a window connects, `brain.used` {name, title, model, away}. A question that is being answered is still answered by the model it was put to.
+- **Websites are kept out.** A page in a browser can send to 127.0.0.1; the server refuses every request and connection that names another page's origin (`api/own_pages.py`).
+- **What a cloud model gets.** Choosing one stops a running task and whatever is being sent in the background, and only then changes the address; it empties the conversation; talks, goals and pictures recorded before that moment are not shown to it, nor are the titles of open windows. From then on it gets what every model gets: each screenshot, the words, and the output of its commands. Commands run on this computer, so a cloud model can read files with them as the local one can.
+- **Words while it answers.** A sentence spoken while an answer is being written goes into that answer: it is cut off, the sentence is added, and the answer begins anew (`Cut` in the stream, `taken` in a check; at most 6 times). An action chosen before the sentence is not carried out. With `qwen4_live` the engine does it without a new request (`push` with `while_writing`, which does not wait for the engine's only place; the event `revised` tells with `said` how many sentences are in); with the others the shell sends the question again.
+- **Reading ahead** (`qwen4_live` only): when the user begins to speak, the screen is taken and read. If it still looks the same when the sentence is over, the question goes without a picture.
+- **Thousandths.** Gemini 3.5 Flash-Lite gives places from 0 to 1000 whatever it is told. What goes to it is rewritten to thousandths and its answer back to pixels, so the log, the clicks and the rules about private windows know pixels only.
+
+`night/brains_check.py` compares them: the same made-up sentences and drawn pages for each, nothing carried out on the computer. Two rounds of five tasks on 2026-12-24 (press a button; tick five boxes with a change of mind; turn pages one by one, with another end said on the way; read a total; type and search), medians:
+
+| Model | Tasks right | Last word to first action | A word during a task to the next action | Five ticks | Turn to page 9 |
+|---|---|---|---|---|---|
+| Qwen4 | 10 of 10 | 2.7 s | 2.4 s | 13 s | 16 s |
+| Qwen4, conversation kept open | 10 of 10 | 1.6 s | 2.2 s | 7 and 13 s | 18 s |
+| DeepSeek | 10 of 10 | 2.4 s | 2.7 s | 14 s | 19 s |
+| Gemini Helium | 10 of 10 | 5.3 s | 6.1 s | 28 and 53 s | 67 s |
+| Gemini 3.5 Flash-Lite | 8 of 10 | 3.9 s | 3.5 s | not done, 34 s | 44 s, not done |
+
+- The 1.0 s of silence that is waited for is in every number.
+- The open conversation is faster only at the start, because the screen was read while the user spoke. A step inside a task takes as long as before.
+- While the user speaks the shell starts nothing new, so with the quick models a word nearly always came between two steps (10 of 11); only slow answers were cut off in the middle.
+- After the corrections that followed the review, one more round: the open conversation and DeepSeek 5 of 5 each, times as above. The open conversation alone, twenty tasks in one session: 20 of 20, 1.5 s to the first action from the first to the last; when the memory was shortened (about ten times) the longest answer took 3.6 s.
+- Not covered: a real voice, a real screen with a cloud model, tasks with documents or commands (they were switched off here).
+- Helium's answers took 3 to 18 s each; that is Google's service, not the shell.
+- Flash-Lite: the conversion is right (30 of 30 with a short prompt, within 6 px). With the shell's long prompt it sees about 1 place in 10 forty pixels too high, always by the same amount, and then keeps clicking there. More thinking, a 16:9 frame or `detail: high` changed nothing (20 questions each).
+
+### Where the time goes
+**What the user feels**, from the last word to the first action, nothing running before (three voice sessions of 2026-12-24, medians):
+
+| Part | Time | Whose |
+|---|---|---|
+| silence waited for before the sentence counts as ended (`PAUSE_S`, live_ears.py) | 1.0 s | ours |
+| hearing the whole sentence once more | 0.14 s | computer |
+| new picture | 0.76 s | mostly the computer |
+| reading the question | 0.60 s | mostly the computer |
+| writing the action | 0.12 s | computer |
+
+Together about 2.6 s. While a task runs, the step that is under way comes on top.
+
+Second voice session of 2026-12-24 (screen 3440x1440, picture 1920x804), medians from engine.log and journal.jsonl, 65 of 66 calls matched:
+
+| Call | Whole | Picture | Reading | Writing |
+|---|---|---|---|---|
+| step, nothing new to see (13) | 0.59 s | 0 | 0.40 | 0.16 |
+| step with a new picture (26) | 2.96 s | 1.92 | 0.70 | 0.24 |
+| check, nothing new to see (18) | 0.86 s | 0 | 0.40 | 0.51 |
+| check with a new picture (6) | 2.88 s | 1.48 | 0.80 | 0.79 |
+
+So the known 0.6 s holds only while there is nothing new to see.
+
+- **Limits of this computer.** The model is 19.8 GiB and the card has 16: 11.0 lie on the card, 8.5 in main memory. Main memory is 31 GB; with other programs open less than the engine's guard of 1 GB stayed free. In the first session requests then waited up to 23 s and two were stopped.
+- **Our doing.** At 49000 to 53000 tokens the conversation is cut to about 28000, and about 25000 are read again: seven waits of 8 to 15 s in the two sessions. A faster computer shortens them, only another way of cutting removes them.
+- **Not known.** One new picture took 0.29 s at the start of a session, about 0.75 s with fewer than five pictures in the conversation, and with 20 to 25 of them 1.2 s in the first session and 2.1 s in the second. Encoding borrows memory of the card, which fills as the conversation grows; that this is the reason is a guess. Basalt 0.11.0 says it handles the pictures of a conversation more cheaply; not tried.
+
+**What could be done, worked out from the records only (nothing changed, no model was run for it):**
+
+- *Think during the silence.* At the first short pause (0.25 s) the sentence is heard in full anyway. In 52 of 85 sentences that text was already the final one, 0.66 s (median) before the end was declared. Asking the model then, and holding its answer back until the 1 s is over, would save about 0.8 s in those. In 20 pauses the user went on; those answers would be thrown away. LiveKit and Deepgram do the same ("preemptive generation", "eager end of turn"). Shortening the 1 s instead cuts sentences: even with it 19 of 85 were followed by the next within 1.5 s.
+- *Cut deeper.* A step adds about 2100 tokens with a picture and a check 800, so in steady work the cut came every 0.5 to 1.4 minutes. `evict_target_ratio` 0.50 -> 0.25 would, at the measured 2400 tokens a second, make of 13 waits of 11 s (134 s in the three sessions) 7 of about 5 s (31 s). Price: it remembers fewer of the earlier steps word for word; the summary and `recall_history` stay. `rollover_idle_ratio` 0.85 lies so close to the limit of 0.90 that it is hardly ever cut while nobody waits.
+
+Both need a test with the model before they are believed.
+
 ## Tables as text (trial, not connected)
 A world with `tables = True` gets two more actions (live_shell.SYSTEM_TABLES, SCHEMA_TABLES): `read` {sheet, range} and `write` {sheet, cell, rows}. After either the world keeps the result in `got`, and the shell passes it on as the next message; a write names every cell that changed, before and after. `write` waits, like `type`, until the user has finished the sentence. No world has `tables` today; the in-memory workbook of the trial is in git (see the end).
 
@@ -142,8 +221,8 @@ Each project has its own Python; run each line inside its folder.
 
 | Folder | Command | On 2026-12-24 |
 |---|---|---|
-| desk-next | `python -m pytest` with Anaconda's Python | 213 passed |
-| mini | `bash ../desk/mini-patches/test.sh` (one process for each file, 35 s) | 402 passed, 1 skipped |
+| desk-next | `python -m pytest` with Anaconda's Python | 217 passed |
+| mini | `bash ../desk/mini-patches/test.sh` (one process for each file, 35 s) | 463 passed, 1 skipped |
 | desk-agent | `python -m pytest tests` with Python 3.13 | 104 passed |
 | miniskydive-latest | `.venv/Scripts/python.exe -m pytest` | 159 passed, 1 skipped |
 | miniskydive | `PYTHONPATH=src ../miniskydive-latest/.venv/Scripts/python.exe -m pytest` (its own .venv has no pytest) | 168 passed, 4 failed |

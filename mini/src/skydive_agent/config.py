@@ -58,6 +58,7 @@ class LLMConfig:
     api_key_env: str = "SKYDIVE_API_TOKEN"
     api_key_value: str = ""
     api_key_cleared: bool = False
+    other_keys: tuple[str, ...] = field(default=(), repr=False)  # of the models that can be switched to: kept out of every log
     fallback_base_url: str = ""
     fallback_model: str = ""
     fallback_api_key_value: str = ""
@@ -104,6 +105,7 @@ class ContextConfig:
     persistent_desktop_memory: bool = True
     desktop_memory_id: str = "desktop"
     restore_recent_memory: bool = True
+    history_from: float = 0.0  # what was recorded before this time is not shown to the model
 
 
 @dataclass

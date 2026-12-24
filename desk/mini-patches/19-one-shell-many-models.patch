@@ -1,0 +1,1904 @@
+diff --git a/CHANGES.md b/CHANGES.md
+index fc171fd..4e83b20 100644
+--- a/CHANGES.md
++++ b/CHANGES.md
+@@ -2,10 +2,10 @@
+ 
+ This folder is a modified copy of [MiniSkydive](https://github.com/MiG-NJU/MiniSkydive) at commit `71742efba690059208d39fcbf070f58c3f7e0af2`, under the Apache License 2.0 (see `LICENSE`). It is not the original and not maintained by its authors.
+ 
+-**Changed files:** `config.toml`, `src/skydive_agent/config.py`, `src/skydive_agent/types.py`, in `src/skydive_agent/actions`: `bash_tool.py`, `parser.py`, `windows_executor.py`, in `agent`: `prompts.py`, `reflector.py`, `runtime.py`, `api/skydive_session.py`, `llm/client.py`; `windows/miniskydive_win.py`; `tests/test_llm_and_asr.py`, `tests/test_memory_and_history.py`.
++**Changed files:** `config.toml`, `src/skydive_agent/config.py`, `src/skydive_agent/types.py`, in `src/skydive_agent/actions`: `bash_tool.py`, `parser.py`, `windows_executor.py`, in `agent`: `prompts.py`, `reflector.py`, `runtime.py`, `api/skydive_session.py`, `llm/client.py`; `api/server.py`, `context/history_store.py`; `windows/miniskydive_win.py`; `tests/test_llm_and_asr.py`, `tests/test_memory_and_history.py`.
+ 
+-**Added files:** `src/skydive_agent/actions/end_command.py`, `actions/windows_seen.py`, `agent/said.py`, `context/journal.py`, `context/originals.py`, `talk_panel.py`; `tests/test_command_field.py`, `test_commands_first.py`, `test_journal.py`, `test_local_model.py`, `test_originals.py`, `test_said_meanwhile.py`, `test_show_once.py`, `test_talk_panel.py`, `test_two_screens.py`, `tests_command.py`; this file.
++**Added files:** `src/skydive_agent/actions/end_command.py`, `actions/windows_seen.py`, `agent/said.py`, `api/brains.py`, `api/own_pages.py`, `llm/dialects.py`, `llm/live.py`, `llm/thousandths.py`, `context/journal.py`, `context/originals.py`, `talk_panel.py`; `tests/test_command_field.py`, `test_commands_first.py`, `test_journal.py`, `test_local_model.py`, `test_models.py`, `test_originals.py`, `test_said_meanwhile.py`, `test_show_once.py`, `test_talk_panel.py`, `test_two_screens.py`, `tests_command.py`; this file.
+ 
+ **Left out on GitHub:** `skydive-arena`, `assets`, `app` (macOS), `android`, `.github`, the technical report and the Chinese README. The pictures in `README.md` are therefore missing.
+ 
+-What the changes do: `../desk-next/ARCHITECTURE.md`, section v0.34. One patch for each step: `../desk/mini-patches`.
++What the changes do: `../desk-next/ARCHITECTURE.md`, section v0.34 (several models: v0.36 there). One patch for each step: `../desk/mini-patches`.
+diff --git a/src/skydive_agent/agent/reflector.py b/src/skydive_agent/agent/reflector.py
+index 1f5a0e1..6c62fee 100644
+--- a/src/skydive_agent/agent/reflector.py
++++ b/src/skydive_agent/agent/reflector.py
+@@ -66,6 +66,7 @@ class ReflectionReport:
+     usage: dict[str, Any]
+     messages_sent: int
+     evicted_before_call: bool
++    taken: int = 0  # sentences the user said while it was thought out; the decision knows them
+ 
+ 
+ class PostActionReflector:
+@@ -297,4 +298,5 @@ class PostActionReflector:
+             usage=res.usage,
+             messages_sent=len(messages),
+             evicted_before_call=evicted,
++            taken=getattr(res, "taken", 0),
+         )
+diff --git a/src/skydive_agent/agent/runtime.py b/src/skydive_agent/agent/runtime.py
+index 06f76c6..28c9d1d 100644
+--- a/src/skydive_agent/agent/runtime.py
++++ b/src/skydive_agent/agent/runtime.py
+@@ -51,11 +51,12 @@ from ..context.history_store import HistoryStore, parse_recall_directive
+ from ..context.journal import Journal, cost, describe, on_this_computer, tokens
+ from ..context.memory import SharedKVCacheMemory32K
+ from ..context.originals import Originals, office_documents
+-from ..llm.client import DualModeLLM, UnifiedDualModeLLM
++from ..llm.client import Cut, DualModeLLM
++from ..llm.live import LiveLLM
+ from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
+ from .prompts import build_system_prompt
+ from .reflector import PostActionReflector
+-from .said import MORE, Said, answer_in, means_go_on, means_stop, not_stopped, taken_up_again
++from .said import MORE, Said, answer_in, just_said, means_go_on, means_stop, not_stopped, taken_up_again
+ 
+ EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
+ _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
+@@ -94,12 +95,13 @@ class SkyDiveRuntime:
+             self.history = HistoryStore(self.cfg.context.runs_dir)
+         self._owns_llm = llm is None
+         self._owns_asr = asr is None
+-        self.llm: DualModeLLM = llm or UnifiedDualModeLLM(self.cfg.llm, session_id=self.history.session_id)
++        self.llm: DualModeLLM = llm or LiveLLM(self.cfg.llm, session_id=self.history.session_id)
+         self.asr: FastASR = asr or make_asr(self.cfg.asr)
+         self._custom_executor = executor is not None
+         self.executor: ActionExecutor = executor or self._build_default_executor()
+         self.vad: StreamingVAD = make_vad(self.cfg.vad)
+         self.memory = SharedKVCacheMemory32K(build_system_prompt(self._resolved_target()), self.cfg.context)
++        self.history.shown_from = self.cfg.context.history_from
+         self.journal = Journal(self.history.session_dir / "journal.jsonl", secrets=self._secrets)
+         self.journal.write("session.start", **describe(self.cfg), system_prompt=build_system_prompt(self._resolved_target()))
+         self.originals = Originals(self.history.session_dir, open_documents=(lambda: []) if self.cfg.agent.dry_run else office_documents)
+@@ -110,6 +112,7 @@ class SkyDiveRuntime:
+         self._closing = False  # the running task is over and only tells its result: it takes no more words
+         self._told = False  # has the user heard anything since they last spoke or a command last ran?
+         self._stopped_goal: str | None = None  # what "go on" means
++        self._reading: asyncio.Task[ScreenFrame | None] | None = None  # the screen, read while the user is still speaking
+         self._asked: dict[str, Any] = {}  # which step and picture the running model call is about
+         if hasattr(self.llm, "on_call"):
+             self.llm.on_call = self._note_call
+@@ -384,7 +387,7 @@ class SkyDiveRuntime:
+ 
+     def _secrets(self) -> list[str]:
+         llm = self.cfg.llm
+-        return [k for k in (llm.api_key(), llm.fallback_api_key_value, self.cfg.asr.api_key()) if k]
++        return [k for k in (llm.api_key(), llm.fallback_api_key_value, self.cfg.asr.api_key(), *llm.other_keys) if k]
+ 
+     def _about_to_ask(self, step: int, frame: ScreenFrame | None) -> None:
+         self._asked = {"step": step}
+@@ -724,6 +727,58 @@ class SkyDiveRuntime:
+         elif not self.is_idle:
+             await self.stop_current(reason="superseded_by_new_input")
+ 
++    def _on_the_way(self) -> list[asyncio.Task[Any]]:
++        """Requests in the background that hold the conversation as it was."""
++        return [t for t in (self._reading, self._prefill_task) if t is not None and not t.done()]
++
++    def ready_for(self, brain: Any) -> bool:
++        return not self._on_the_way() and (self.is_idle or not brain.away)
++
++    async def let_go(self, brain: Any) -> None:
++        """Before a switch. Sessions share their settings: with the address changed first, what is under way would go to the new model."""
++        if brain.away and not self.is_idle:
++            await self.stop_current(reason="brain_changed")
++        tasks = self._on_the_way()
++        for task in tasks:
++            task.cancel()
++        await asyncio.gather(*tasks, return_exceptions=True)
++
++    def use_brain(self, brain: Any) -> None:
++        """Another model answers from the next question on (api/brains.py). One on another computer starts afresh: what was said
++        and shown before is not handed to it. Every runtime must be `ready_for` it."""
++        for llm in (self.cfg.llm, getattr(self.llm, "cfg", self.cfg.llm)):
++            llm.dialect, llm.base_url, llm.model = brain.dialect, brain.base_url.rstrip("/"), brain.model
++            llm.api_key_value, llm.api_key_cleared = brain.api_key, not brain.api_key
++        if hasattr(self.llm, "_dedup_checked"):
++            self.llm._dedup_checked, self.llm._dedup_enabled = False, False
++            self.llm._uploaded_img_keys.clear()
++        self._server_len_checked = False
++        self.cfg.context.history_from = self.history.shown_from = time.time() if brain.away else 0.0
++        if brain.away:
++            self.memory.clear()
++            self._stopped_goal, self._reading, self._last_reflection = None, None, None
++        self.journal.write("brain.used", **brain.shown())
++
++    def read_ahead(self) -> None:
++        """The user begins to speak. A model whose conversation stays open reads the screen until the sentence is over."""
++        if self.is_idle and getattr(self.llm, "reads_ahead", False) and (self._reading is None or self._reading.done()):
++            self._reading = asyncio.create_task(self._read_screen())
++
++    async def _read_screen(self) -> ScreenFrame | None:
++        frame = await asyncio.to_thread(self._capture_if_enabled, "speaking")
++        return frame if frame is not None and await self.llm.read_ahead(self.memory.messages(), frame.jpeg_bytes) else None
++
++    async def _screen_read_ahead(self) -> ScreenFrame | None:
++        """The picture the model has read already, if the screen still looks like it."""
++        reading, self._reading = self._reading, None
++        if reading is None or self._frame_provider is None:
++            return None
++        frame = (await asyncio.gather(reading, return_exceptions=True))[0]
++        if not isinstance(frame, ScreenFrame):
++            return None
++        now = await asyncio.to_thread(self._frame_provider, self._frame_seq + 1)
++        return frame if now is not None and self._visual_diff_ratio(frame.jpeg_bytes, now.jpeg_bytes) < 0.015 else None
++
+     async def _while_running(self, text: str, source: str) -> dict[str, Any]:
+         """A sentence during a task: stop it or make the sentence part of it."""
+         if means_stop(text):
+@@ -731,7 +786,9 @@ class SkyDiveRuntime:
+             return {"status": "stopped", "goal": text}
+         self._said.add(text)
+         self.history.log_user_input(text, source=source)
+-        await self._emit("input.added", source=source, text=text, goal=self._current_goal)
++        take_in = getattr(self.llm, "take_in", None)  # into the answer that is being written, or else the next question has it
++        taken = take_in is not None and await take_in(just_said(text))
++        await self._emit("input.added", source=source, text=text, goal=self._current_goal, at_once=taken)
+         self._resume_event.set()
+         self._live_speech_event.set()  # ends a `wait`
+         self._live_stream_event.set()
+@@ -1136,6 +1193,8 @@ class SkyDiveRuntime:
+                 or (time.time() - self._latest_frame.ts) >= 3.0
+             )
+             initial_frame = self._latest_frame if not fresh_needed else await asyncio.to_thread(self._capture_if_enabled, "initial")
++        elif source == "voice" and (ahead := await self._screen_read_ahead()) is not None:
++            initial_frame = ahead
+         elif self._frame_provider is not None or self.cfg.agent.auto_capture_screen or self._latest_frame is None:
+             # If the user just had a fresh frame recorded (< 2.0s ago, e.g. from partial speech or live stream)
+             # and the screen has NOT visually changed, reuse it to hit 100% KV cache without re-uploading a 200KB JPEG.
+@@ -1251,9 +1310,9 @@ class SkyDiveRuntime:
+                     self._initial_frame_recorded = True
+                     frame_info = (
+                         f"Initial screenshot seq={attach_frame.seq} captured at {attach_frame.ts_str} "
+-                        f"(archived in {self.history.history_path})."
++                        f"(archived in {self.history.told_path})."
+                         if attach_frame is not None
+-                        else f"History archived in {self.history.history_path}."
++                        else f"History archived in {self.history.told_path}."
+                     )
+                     fast_user_text = (
+                         f"[MODE: FAST_ACTION]\n"
+@@ -1349,7 +1408,7 @@ class SkyDiveRuntime:
+                         self._live_stream_notes.clear()
+                     self._live_speech_event.clear()
+                     recall_block = (
+-                        f"\nRecalled excerpts from {self.history.history_path}:\n{recalled_history}\n"
++                        f"\nRecalled excerpts from {self.history.told_path}:\n{recalled_history}\n"
+                         if recalled_history
+                         else "\n"
+                     )
+@@ -1403,13 +1462,14 @@ class SkyDiveRuntime:
+                 parser = LineActionParser()
+                 raw_chunks: list[str] = []
+                 step_results: list[ActionResult] = []
+-                cmd_queue: asyncio.Queue[ActionCommand | None] = asyncio.Queue()
++                cmd_queue: asyncio.Queue[tuple[ActionCommand, int] | None] = asyncio.Queue()  # and how many sentences it was chosen with
+ 
+                 async def executor_worker() -> None:
+                     while True:
+-                        cmd = await cmd_queue.get()
+-                        if cmd is None:
++                        item = await cmd_queue.get()
++                        if item is None:
+                             return
++                        cmd, words_known = item
+                         while not self._resume_event.is_set():
+                             try:
+                                 await asyncio.wait_for(self._resume_event.wait(), timeout=6.0)
+@@ -1418,7 +1478,7 @@ class SkyDiveRuntime:
+                                     self._resume_event.set()
+                         if self._cancel_event.is_set():
+                             continue
+-                        if len(self._said) > words_then and cmd.verb.lower() not in ("say", "noop", "done", "escalate", "wait"):
++                        if len(self._said) > words_known and cmd.verb.lower() not in ("say", "noop", "done", "escalate", "wait"):
+                             # Chosen before the user's last sentence: it may be just what that corrects.
+                             step_results.append(ActionResult(command=cmd, ok=False, error=_UNDONE))
+                             continue
+@@ -1475,17 +1535,22 @@ class SkyDiveRuntime:
+                 try:
+                     if step == 1 and instant_clear:
+                         raw_chunks.append(instant_clear.raw)
+-                        cmd_queue.put_nowait(instant_clear)
++                        cmd_queue.put_nowait((instant_clear, words_then))
+                     else:
+                         async for delta in self.llm.stream_fast_action(action_messages):
+                             if self._cancel_event.is_set():
+                                 break
+                             raw_chunks.append(delta)
++                            if isinstance(delta, Cut):  # what follows was chosen with the user's last sentence
++                                parser = LineActionParser()
++                                self._said.heard(delta.count)
++                                words_then += delta.count
++                                continue
+                             for cmd in parser.feed(delta):
+-                                cmd_queue.put_nowait(cmd)
++                                cmd_queue.put_nowait((cmd, words_then))
+                         if not self._cancel_event.is_set():
+                             for cmd in parser.flush():
+-                                cmd_queue.put_nowait(cmd)
++                                cmd_queue.put_nowait((cmd, words_then))
+                     cmd_queue.put_nowait(None)
+                     await worker
+                 except BaseException:
+@@ -1821,12 +1886,13 @@ class SkyDiveRuntime:
+                         action_results=burst_action_results,
+                         memory=self.memory,
+                         post_action_frame=post_frame,
+-                        history_path=str(self.history.history_path),
++                        history_path=self.history.told_path,
+                         loop_note=loop_note,
+                         frame_warning="\n".join(filter(None, [post_action_stale_note, self._elsewhere()])),
+                         history_bounds=self.history.time_bounds(),
+                         session_index=self.history.session_index(),
+                     )
++                    self._said.heard(report.taken)
+                     burst_action_results = []
+                     burst_steps = 0
+                     recent_signatures.clear()
+@@ -1885,7 +1951,7 @@ class SkyDiveRuntime:
+                                 step=step,
+                                 memory=self.memory,
+                                 recalled=recalled,
+-                                history_path=str(self.history.history_path),
++                                history_path=self.history.told_path,
+                                 recall_index=tool_rounds,
+                             )
+                         else:
+@@ -1918,6 +1984,7 @@ class SkyDiveRuntime:
+                                 tool_index=tool_rounds,
+                                 frame=await self._picture_of(bash_res, step),
+                             )
++                        self._said.heard(report.taken)
+                         if report.evicted_before_call:
+                             st = self.memory.stats()
+                             self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
+diff --git a/src/skydive_agent/agent/said.py b/src/skydive_agent/agent/said.py
+index 0e6c35c..d684c09 100644
+--- a/src/skydive_agent/agent/said.py
++++ b/src/skydive_agent/agent/said.py
+@@ -43,6 +43,12 @@ def answer_in(goal: str) -> str:
+     return f"The user is speaking {language} now: every `say` is in {language}, whatever language earlier messages are in."
+ 
+ 
++def just_said(text: str) -> str:
++    """A sentence for the answer that is being written while it is spoken."""
++    return (f"The user has just said, while you were answering:\n- {text.strip()}\nIt belongs to the task; where it conflicts with something "
++            f"earlier, the later words count. Now give the whole answer again, in the form asked for above.\n{answer_in(text)}")
++
++
+ def means_stop(text: str) -> bool:
+     plain = _MARKS.sub("", text)
+     return bool(_STOP.fullmatch(plain) or _HEARD_FOR_STOP.fullmatch(plain))
+@@ -84,6 +90,10 @@ class Said:
+     def add(self, text: str) -> None:
+         self._words = (*self._words, text.strip())
+ 
++    def heard(self, count: int) -> None:
++        """`count` more sentences went into an answer while it was being written."""
++        self._given = min(len(self._words), self._given + count)
++
+     def with_goal(self, goal: str) -> str:
+         """The goal as the next question to the model has to state it."""
+         self._given = len(self._words)
+diff --git a/src/skydive_agent/api/brains.py b/src/skydive_agent/api/brains.py
+new file mode 100644
+index 0000000..68d51b0
+--- /dev/null
++++ b/src/skydive_agent/api/brains.py
+@@ -0,0 +1,44 @@
++"""Which model answers: a list given to the server at its start, and a switch between them.
++
++The keys stay in the memory of the server: they are never sent back, never logged, and no command of a model can read them.
++"""
++from __future__ import annotations
++
++from dataclasses import dataclass, field
++from typing import Any
++
++from ..context.journal import on_this_computer
++
++_NEEDED = ("name", "title", "dialect", "base_url", "model")
++
++
++@dataclass(frozen=True)
++class Brain:
++    name: str
++    title: str  # for the user
++    dialect: str  # llm/dialects.py
++    base_url: str
++    model: str
++    api_key: str = field(default="", repr=False)
++
++    @property
++    def away(self) -> bool:
++        """On another computer: the screenshots go there."""
++        return not on_this_computer(self.base_url)
++
++    def shown(self) -> dict[str, Any]:
++        return {"name": self.name, "title": self.title, "model": self.model, "away": self.away}
++
++
++def read_brains(raw: Any) -> dict[str, Brain]:
++    if not isinstance(raw, list) or not raw:
++        raise ValueError("brains: a list is needed")
++    found = {}
++    for item in raw:
++        if not isinstance(item, dict) or any(not isinstance(item.get(k), str) or not item[k].strip() for k in _NEEDED):
++            raise ValueError(f"brains: each needs {', '.join(_NEEDED)}")
++        key = item.get("api_key", "")
++        if not isinstance(key, str):
++            raise ValueError("brains: api_key is a text")
++        found[item["name"]] = Brain(**{k: item[k].strip() for k in _NEEDED}, api_key=key.strip())
++    return found
+diff --git a/src/skydive_agent/api/own_pages.py b/src/skydive_agent/api/own_pages.py
+new file mode 100644
+index 0000000..787f970
+--- /dev/null
++++ b/src/skydive_agent/api/own_pages.py
+@@ -0,0 +1,28 @@
++"""Websites are kept out of the local server.
++
++Any page open in a browser can send to 127.0.0.1. Here that would mean: choose where screenshots go, or give the computer orders.
++A browser always names the page's origin; programs like the bar name none.
++"""
++from __future__ import annotations
++
++from urllib.parse import urlsplit
++
++from starlette.datastructures import Headers
++from starlette.responses import PlainTextResponse
++from starlette.types import ASGIApp, Receive, Scope, Send
++from starlette.websockets import WebSocketClose
++
++
++class OwnPagesOnly:
++    def __init__(self, app: ASGIApp) -> None:
++        self.app = app
++
++    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
++        if scope["type"] in ("http", "websocket"):
++            headers = Headers(scope=scope)
++            origin = headers.get("origin")
++            if origin is not None and urlsplit(origin).netloc != headers.get("host"):
++                refuse = WebSocketClose(code=1008) if scope["type"] == "websocket" else PlainTextResponse("not for other websites", 403)
++                await refuse(scope, receive, send)
++                return
++        await self.app(scope, receive, send)
+diff --git a/src/skydive_agent/api/server.py b/src/skydive_agent/api/server.py
+index 3aff8b4..97cf13b 100644
+--- a/src/skydive_agent/api/server.py
++++ b/src/skydive_agent/api/server.py
+@@ -21,6 +21,7 @@ from contextlib import asynccontextmanager
+ from typing import Any
+ 
+ from starlette.applications import Starlette
++from starlette.middleware import Middleware
+ from starlette.requests import Request
+ from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
+ from starlette.routing import Route, WebSocketRoute
+@@ -33,6 +34,8 @@ from ..config import AppConfig, sanitize_ascii_field
+ from ..context.history_store import HistoryStore
+ from ..llm.realtime_bridge import resolve_realtime_provider
+ from .console_ui import CONSOLE_HTML
++from .brains import Brain, read_brains
++from .own_pages import OwnPagesOnly
+ from .skydive_session import SkydiveAppSession
+ 
+ _SAFE_SID_RE = re.compile(r"[^A-Za-z0-9._-]+")
+@@ -304,6 +307,45 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
+             asyncio.create_task(_safe_prewarm(rt.asr))
+         return await get_config(req)
+ 
++    brains: dict[str, Brain] = {}
++    in_use: dict[str, str | None] = {"name": None}
++
++    def shown_brains() -> dict[str, Any]:
++        return {"brains": [b.shown() for b in brains.values()], "now": in_use["name"]}
++
++    def all_runtimes() -> list[SkyDiveRuntime]:
++        return [rt, *sessions._sessions.values(), *(s.runtime for s in sessions._app_sessions.values())]
++
++    async def get_brains(_req: Request) -> JSONResponse:
++        return JSONResponse(shown_brains())
++
++    async def use_brain(req: Request) -> JSONResponse:
++        """{"brains": [...]} at the start, {"use": name} to switch. The model that is asked a question now still answers it."""
++        try:
++            body = await req.json()
++            given = read_brains(body["brains"]) if "brains" in body else brains
++            name = body.get("use")
++            if name is not None and name not in given:
++                raise ValueError(f"no such model here: {name}")
++        except (ValueError, TypeError) as exc:
++            return JSONResponse({"error": str(exc)}, status_code=400)
++        if given is not brains:
++            brains.clear()
++            brains.update(given)
++            for r in all_runtimes():
++                r.cfg.llm.other_keys = tuple(b.api_key for b in given.values() if b.api_key)
++        if name is not None and (name != in_use["name"] or given is not brains):
++            brain = brains[name]
++            while waiting := [r for r in all_runtimes() if not r.ready_for(brain)]:
++                for r in waiting:
++                    await r.let_go(brain)
++            for r in all_runtimes():
++                r.use_brain(brain)
++            in_use["name"] = name
++            for sess in list(sessions._app_sessions.values()):
++                await sess.emit("brain.used", **brain.shown())
++        return await get_brains(req)
++
+     async def list_sessions(_req: Request) -> JSONResponse:
+         return JSONResponse({"sessions": sessions.list_sessions(), "count": sessions.active_count()})
+ 
+@@ -473,6 +515,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
+ 
+     async def skydive_session_ws(ws: WebSocket) -> None:
+         session = SkydiveAppSession(ws, rt)
++        session.brains = shown_brains() if brains else {}
+         sessions.register_app_session(session)
+         try:
+             await session.run()
+@@ -600,6 +643,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
+             Route("/v1/device/screenshot.jpg", device_screenshot, methods=["GET"]),
+             Route("/v1/config", get_config, methods=["GET"]),
+             Route("/v1/config", update_config, methods=["POST"]),
++            Route("/v1/brains", get_brains, methods=["GET"]),
++            Route("/v1/brains", use_brain, methods=["POST"]),
+             Route("/v1/sessions", list_sessions, methods=["GET"]),
+             Route("/v1/sessions/{session_id}", delete_session, methods=["DELETE"]),
+             Route("/v1/context", context_stats, methods=["GET"]),
+@@ -612,6 +657,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
+             WebSocketRoute("/v1/stream", stream_ws),
+             WebSocketRoute("/v1/session", skydive_session_ws),
+         ],
++        middleware=[Middleware(OwnPagesOnly)],
+         lifespan=lifespan,
+     )
+     app.state.runtime = rt
+diff --git a/src/skydive_agent/api/skydive_session.py b/src/skydive_agent/api/skydive_session.py
+index e64de48..0f9d37b 100644
+--- a/src/skydive_agent/api/skydive_session.py
++++ b/src/skydive_agent/api/skydive_session.py
+@@ -556,6 +556,7 @@ class SkydiveAppSession:
+         self.ws = ws
+         self.base_runtime = base_runtime
+         self.session_id = "s_" + uuid.uuid4().hex[:16]
++        self.brains: dict[str, Any] = {}  # the models it can be switched between, and the one that answers
+         self._t0 = time.monotonic()
+         self._send_lock = asyncio.Lock()
+ 
+@@ -1284,6 +1285,7 @@ class SkydiveAppSession:
+                         # Instantly soft-pause pending GUI clicks (both user tasks and proactive screen watch!)
+                         if self.runtime._state in ("running", "watching"):
+                             self.runtime.set_soft_pause(True)
++                        self.runtime.read_ahead()
+                         await self.emit("live.activity", who="user", active=True)
+                         await self.set_label("Listening")
+                     elif ev.kind == "speech_partial":
+@@ -1342,6 +1344,8 @@ class SkydiveAppSession:
+                 decider=f"low-think-json({self.runtime.cfg.llm.reflect_reasoning_effort})",
+             )
+             await self.emit("computer.label.updated", label=self.status_label)
++            if self.brains:
++                await self.emit("session.brains", **self.brains)
+             return
+ 
+         if etype == "media.frame.meta":
+diff --git a/src/skydive_agent/config.py b/src/skydive_agent/config.py
+index 2377c42..e4d8b08 100644
+--- a/src/skydive_agent/config.py
++++ b/src/skydive_agent/config.py
+@@ -58,6 +58,7 @@ class LLMConfig:
+     api_key_env: str = "SKYDIVE_API_TOKEN"
+     api_key_value: str = ""
+     api_key_cleared: bool = False
++    other_keys: tuple[str, ...] = field(default=(), repr=False)  # of the models that can be switched to: kept out of every log
+     fallback_base_url: str = ""
+     fallback_model: str = ""
+     fallback_api_key_value: str = ""
+@@ -104,6 +105,7 @@ class ContextConfig:
+     persistent_desktop_memory: bool = True
+     desktop_memory_id: str = "desktop"
+     restore_recent_memory: bool = True
++    history_from: float = 0.0  # what was recorded before this time is not shown to the model
+ 
+ 
+ @dataclass
+diff --git a/src/skydive_agent/context/history_store.py b/src/skydive_agent/context/history_store.py
+index 79e0c41..b344d00 100644
+--- a/src/skydive_agent/context/history_store.py
++++ b/src/skydive_agent/context/history_store.py
+@@ -274,6 +274,7 @@ class HistoryStore:
+             datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
+         )
+         self.include_legacy_sessions = include_legacy_sessions
++        self.shown_from = 0.0  # a model on another computer sees nothing recorded before it was chosen
+         base_runs = Path(runs_dir).expanduser()
+         try:
+             candidate_frames = base_runs / self.session_id / "frames"
+@@ -496,7 +497,15 @@ class HistoryStore:
+         self._entry_cache[key] = (st.st_mtime_ns, st.st_size, entries)
+         return entries
+ 
+-    def _all_entries(self, *, max_legacy_sessions: int = 30) -> list[tuple[datetime, list[str], Path]]:
++    @property
++    def told_path(self) -> str:
++        """Where the model is told the history lies. The whole path has the user's name in it; commands run in that folder anyway."""
++        return "history.txt" if self.shown_from else str(self.history_path)
++
++    def _all_entries(self) -> list[tuple[datetime, list[str], Path]]:
++        return [e for e in self._recorded_entries() if e[0].timestamp() >= self.shown_from]
++
++    def _recorded_entries(self, *, max_legacy_sessions: int = 30) -> list[tuple[datetime, list[str], Path]]:
+         """Return chronological entries from this timeline (and recent sibling sessions when unified)."""
+         if not self.include_legacy_sessions or not self.runs_root.is_dir():
+             return self._parse_entries_from_file(self.history_path, self.session_dir)
+@@ -621,7 +630,7 @@ class HistoryStore:
+                 user_items.append(f"#{idx}@{dt.strftime('%m-%d %H:%M:%S')}:{snippet}")
+         tail_users = " ; ".join(user_items[-max_user_items:])
+         summary = (
+-            f"Archived memory (`{self.session_dir}`: `history.txt`, `events.jsonl`, `frames/`): "
++            f"Archived memory{'' if self.shown_from else f' (`{self.session_dir}`: `history.txt`, `events.jsonl`, `frames/`)'}: "
+             f"time={start_s}..{end_s}, entries=1..{len(entries)}, screenshots={n_frames}."
+         )
+         if tail_users:
+diff --git a/src/skydive_agent/llm/client.py b/src/skydive_agent/llm/client.py
+index 0f4c709..05068ec 100644
+--- a/src/skydive_agent/llm/client.py
++++ b/src/skydive_agent/llm/client.py
+@@ -10,18 +10,21 @@ Supports two execution modes against the SAME deployed model & shared KV-cache p
+ """
+ from __future__ import annotations
+ 
++import asyncio
+ import hashlib
+ import json
+ import os
+ import time
+ import uuid
+ from contextlib import aclosing
+-from dataclasses import dataclass, field
+-from typing import Any, AsyncIterator, Callable, Protocol
++from dataclasses import dataclass, field, replace
++from typing import Any, AsyncIterator, Awaitable, Callable, Protocol
+ 
+ import httpx
+ 
+ from ..config import LLMConfig, sanitize_api_token, sanitize_ascii_field
++from .dialects import PLAIN, Dialect, dialect_of
++from .thousandths import for_model, plan_to_pixels, to_pixels
+ 
+ 
+ class _Patient(httpx.AsyncHTTPTransport):
+@@ -65,6 +68,19 @@ _CHECK_SCHEMA = {
+ }
+ 
+ 
++def _is_cleanup(messages: list[dict[str, Any]]) -> bool:
++    return bool(messages) and "[MODE: LOW_THINK_STATE_CLEANUP]" in str(messages[-1].get("content"))[:200]
++
++
++def _has_the_form(content: str, messages: list[dict[str, Any]]) -> bool:
++    """Is this the JSON object that was asked for?"""
++    try:
++        found = json.loads(content[content.index("{") : content.rindex("}") + 1])
++    except ValueError:
++        return False
++    return isinstance(found, dict) and (_is_cleanup(messages) or bool({"task_completed", "should_continue", "need_continue"} & found.keys()))
++
++
+ def _last_words(messages: list[dict[str, Any]]) -> str:
+     """What is new in this call: the text of the last message, with a mark for each picture."""
+     content = messages[-1].get("content") if messages else ""
+@@ -80,6 +96,22 @@ class LLMCallResult:
+     elapsed_ms: float = 0.0
+     ttft_ms: float | None = None
+     usage: dict[str, Any] = field(default_factory=dict)
++    taken: int = 0  # sentences of the user that came while it was thought out and are part of it
++
++
++class Cut(str):
++    """In a stream of an answer: what stood before was cut off here, and the answer begins anew with `count` more sentences."""
++
++    count: int
++
++    def __new__(cls, count: int) -> "Cut":
++        made = super().__new__(cls, "\n# cut off: the user has said something more\n")
++        made.count = count
++        return made
++
++
++MAX_CUTS = 6  # then an answer is written to its end
++END = object()
+ 
+ 
+ class DualModeLLM(Protocol):
+@@ -114,6 +146,9 @@ class UnifiedDualModeLLM:
+         self._dedup_enabled: bool = False
+         self._uploaded_img_keys: set[str] = set()
+         self._fallback_active: bool = False
++        self._answering, self._cuts = False, 0
++        self._news: list[str] = []  # said while the present answer is being written
++        self._news_came = asyncio.Event()
+ 
+     def for_session(self, session_id: str) -> "UnifiedDualModeLLM":
+         """Create a lightweight session-isolated client sharing the underlying HTTP pool."""
+@@ -218,14 +253,12 @@ class UnifiedDualModeLLM:
+         base = sanitize_ascii_field(self.cfg.base_url).rstrip("/")
+         return f"{base}/chat/completions"
+ 
+-    def _supports_template_kwargs(self) -> bool:
+-        d = (self.cfg.dialect or "").strip().lower()
+-        u = (self.cfg.base_url or "").strip().lower()
+-        if d in ("openai", "gemini", "openai_realtime", "gemini_live"):
+-            return False
+-        if "api.openai.com" in u or "generativelanguage.googleapis.com" in u or self._is_opencode_endpoint():
+-            return False
+-        return True
++    @property
++    def _dialect(self) -> Dialect:
++        """How this model is spoken to. A public service of others never gets what only one's own server knows."""
++        found, url = dialect_of(self.cfg), (self.cfg.base_url or "").strip().lower()
++        others = "api.openai.com" in url or "generativelanguage.googleapis.com" in url or self._is_opencode_endpoint()
++        return PLAIN if others and "chat_template_kwargs" in found.fast(self.cfg) else found
+ 
+     def build_fast_action_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
+         payload: dict[str, Any] = {
+@@ -236,17 +269,11 @@ class UnifiedDualModeLLM:
+             "max_tokens": self.cfg.action_max_tokens,
+             "temperature": 0.1,
+         }
+-        if self._supports_template_kwargs():
+-            template_kwargs: dict[str, Any] = {"enable_thinking": False}
+-            if self.cfg.dialect.lower() == "deepseek":
+-                template_kwargs["thinking_mode"] = "chat"
+-            payload["chat_template_kwargs"] = template_kwargs
+-        return payload
++        return {**payload, **self._dialect.fast(self.cfg)}
+ 
+     def _check_format(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
+-        """Qwen4 runs on engines that enforce a schema. The state cleanup is asked through here too and answers other fields."""
+-        cleanup = bool(messages) and "[MODE: LOW_THINK_STATE_CLEANUP]" in str(messages[-1].get("content"))[:200]
+-        if self.cfg.dialect.lower() == "qwen4" and not cleanup:
++        """The state cleanup is asked through here too and answers other fields."""
++        if self._dialect.schema and not _is_cleanup(messages):
+             return {"type": "json_schema", "json_schema": {"name": "check", "schema": _CHECK_SCHEMA}}
+         return {"type": "json_object"}
+ 
+@@ -259,17 +286,7 @@ class UnifiedDualModeLLM:
+             "max_tokens": self.cfg.reflect_max_tokens,
+             "response_format": self._check_format(messages),
+         }
+-        if self._supports_template_kwargs():
+-            template_kwargs: dict[str, Any] = {
+-                "enable_thinking": True,
+-                "reasoning_effort": self.cfg.reflect_reasoning_effort,
+-            }
+-            if self.cfg.dialect.lower() == "deepseek":
+-                template_kwargs["thinking_mode"] = "thinking"
+-            else:
+-                payload["reasoning_effort"] = self.cfg.reflect_reasoning_effort
+-            payload["chat_template_kwargs"] = template_kwargs
+-        return payload
++        return {**payload, **self._dialect.check(self.cfg)}
+ 
+     def _report(self, call: str, messages: list[dict[str, Any]], start: float, error: BaseException | None = None, **more: Any) -> None:
+         if self.on_call is not None:
+@@ -287,7 +304,7 @@ class UnifiedDualModeLLM:
+     async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+         start, answer, error = time.perf_counter(), [], None
+         try:
+-            async with aclosing(self._stream_fast_action(messages)) as pieces:
++            async with aclosing(self._stream_with_news(messages)) as pieces:
+                 async for piece in pieces:
+                     answer.append(piece)
+                     yield piece
+@@ -297,6 +314,93 @@ class UnifiedDualModeLLM:
+         finally:
+             self._report("fast", messages, start, error, first_ms=self.last_ttft_ms, usage=dict(self.last_usage), answer="".join(answer))
+ 
++    # ------------------------------------------------------------------ words that come while the model answers
++    reads_ahead = False  # True: `read_ahead` lets the model read the screen before the request is complete
++
++    async def read_ahead(self, messages: list[dict[str, Any]], image: bytes) -> bool:
++        return False
++
++    async def take_in(self, text: str) -> bool:
++        """Words for the answer that is being written: it stops there and begins anew, knowing them. False: nothing is being
++        written, so they belong into the next question."""
++        if not self._answering or self._cuts >= MAX_CUTS:
++            return False
++        self._news = [*self._news, text]
++        self._news_came.set()
++        return True
++
++    def _begin_answer(self) -> None:
++        self._answering, self._cuts, self._news = True, 0, []
++        self._news_came.clear()
++
++    def _next_news(self) -> list[str]:
++        """What has come since; with nothing new the answer is over and takes no more."""
++        news, self._news = self._news, []
++        self._news_came.clear()
++        self._answering, self._cuts = bool(news), self._cuts + bool(news)
++        return news
++
++    async def _or_news(self, work: Awaitable[Any]) -> Any:
++        """The result of `work`, or None when the user has said something."""
++        job, news = asyncio.ensure_future(work), asyncio.ensure_future(self._news_came.wait())
++        try:
++            await asyncio.wait({job, news}, return_when=asyncio.FIRST_COMPLETED)
++            return None if self._news_came.is_set() else job.result()
++        finally:
++            for task in (job, news):
++                task.cancel()
++            await asyncio.gather(job, news, return_exceptions=True)
++
++    async def _stream_with_news(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
++        self._begin_answer()
++        try:
++            while True:
++                written: list[str] = []
++                async with aclosing(self._stream_in_pixels(messages)) as pieces:
++                    while (piece := await self._or_news(anext(pieces, END))) is not None and piece is not END:
++                        written.append(piece)
++                        yield piece
++                if not (news := self._next_news()):
++                    return
++                cut = Cut(len(news))
++                messages = [*messages, {"role": "assistant", "content": "".join(written) + cut}, {"role": "user", "content": "\n".join(news)}]
++                yield cut
++        finally:
++            self._answering = False
++
++    async def _check_with_news(self, messages: list[dict[str, Any]]) -> LLMCallResult:
++        self._begin_answer()
++        taken = 0
++        try:
++            while True:
++                res = await self._or_news(self._check_in_pixels(messages))
++                if not (news := self._next_news()):
++                    return replace(res, taken=taken)
++                taken += len(news)
++                messages = [*messages, {"role": "assistant", "content": Cut(len(news)).strip()}, {"role": "user", "content": "\n".join(news)}]
++        finally:
++            self._answering = False
++
++    async def _stream_in_pixels(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
++        """The answer line by line when its places have to be translated, else as it comes."""
++        asked, size = for_model(messages) if self._dialect.thousandths else (messages, None)
++        rest = ""
++        async with aclosing(self._stream_fast_action(asked)) as pieces:
++            async for piece in pieces:
++                if size is None:
++                    yield piece
++                    continue
++                *lines, rest = (rest + piece).split("\n")
++                for line in lines:
++                    yield to_pixels(line, size) + "\n"
++        if rest and size is not None:
++            yield to_pixels(rest, size)
++
++    async def _check_in_pixels(self, messages: list[dict[str, Any]]) -> LLMCallResult:
++        asked, size = for_model(messages) if self._dialect.thousandths else (messages, None)
++        res = await self._reflect_low_thinking(asked)
++        return res if size is None else replace(res, content=plan_to_pixels(res.content, size))
++
+     async def _stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+         await self._ensure_dedup_probe()
+         self.last_usage = {}
+@@ -360,9 +464,9 @@ class UnifiedDualModeLLM:
+ 
+     async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
+         start = time.perf_counter()
+-        call = "cleanup" if "[MODE: LOW_THINK_STATE_CLEANUP]" in _last_words(messages)[:200] else "check"
++        call = "cleanup" if _is_cleanup(messages) else "check"
+         try:
+-            res = await self._reflect_low_thinking(messages)
++            res = await (self._reflect_low_thinking(messages) if call == "cleanup" else self._check_with_news(messages))
+         except BaseException as exc:
+             self._report(call, messages, start, exc)
+             raise
+@@ -409,8 +513,9 @@ class UnifiedDualModeLLM:
+         msg = choices[0].get("message") if choices else {}
+         content = (msg.get("content") or "").strip() if isinstance(msg, dict) else ""
+         reasoning = (msg.get("reasoning_content") or msg.get("reasoning") or "").strip() if isinstance(msg, dict) else ""
+-        if not content:
+-            # Reasoning hit reflect_max_tokens inside <think>; rescue strict JSON immediately with thinking disabled.
++        if not _has_the_form(content, messages):
++            # Reasoning hit reflect_max_tokens inside <think>, or the answer has another form (DeepSeek sometimes writes a tool
++            # call). Ask at once for the JSON, with thinking disabled; the wrong answer stays out of the conversation.
+             rescue_msgs = list(wire_msgs) + [
+                 {
+                     "role": "user",
+@@ -424,13 +529,14 @@ class UnifiedDualModeLLM:
+             rescue_payload = self.build_fast_action_payload(rescue_msgs)
+             rescue_payload["stream"] = False
+             rescue_payload.pop("stream_options", None)
+-            rescue_payload["max_tokens"] = 512
++            rescue_payload["max_tokens"] = 2048  # room for a command
+             rescue_payload["response_format"] = self._check_format(messages)
+             r2 = await self._client.post(self._endpoint(), headers=self._headers(), json=rescue_payload)
+             if r2.status_code < 400:
+                 c2 = r2.json().get("choices") or []
+                 m2 = c2[0].get("message") if c2 else {}
+-                content = (m2.get("content") or "").strip() if isinstance(m2, dict) else ""
++                second = (m2.get("content") or "").strip() if isinstance(m2, dict) else ""
++                content = second if second and (not content or _has_the_form(second, messages)) else content
+             elapsed_ms = (time.perf_counter() - t0) * 1000.0
+         return LLMCallResult(
+             content=content,
+@@ -446,11 +552,9 @@ class UnifiedDualModeLLM:
+         warms BOTH the fast (`chat`) and slow (`thinking/low`) prefix trees so the next fast AND
+         slow calls both hit 100% of the rolled-over KV cache immediately.
+         """
+-        import asyncio
+-
+         start = time.perf_counter()
+         await self._ensure_dedup_probe()
+-        req_msgs = list(messages)
++        req_msgs = for_model(messages)[0] if self._dialect.thousandths else list(messages)
+         if not req_msgs or req_msgs[-1].get("role") != "user":
+             req_msgs.append({"role": "user", "content": "[PREFILL]"})
+         req_msgs, newly_sent = self._compress_images(req_msgs)
+@@ -466,7 +570,7 @@ class UnifiedDualModeLLM:
+         fast_payload["max_tokens"] = 1
+ 
+         t0 = time.perf_counter()
+-        if self.cfg.dialect.lower() == "deepseek":
++        if self._dialect.two_openings:
+             slow_payload = self.build_low_reflect_payload(req_msgs)
+             slow_payload.pop("response_format", None)
+             slow_payload["max_tokens"] = 1
+diff --git a/src/skydive_agent/llm/dialects.py b/src/skydive_agent/llm/dialects.py
+new file mode 100644
+index 0000000..95ab4df
+--- /dev/null
++++ b/src/skydive_agent/llm/dialects.py
+@@ -0,0 +1,67 @@
++"""What each kind of model wants said differently: how its thinking is switched, and whether its answers can be held to a form.
++
++The shell knows none of this. Another model is one more entry in `_TABLE`.
++"""
++from __future__ import annotations
++
++import re
++from collections.abc import Callable
++from dataclasses import dataclass
++from typing import Any
++
++from ..config import LLMConfig
++
++Extra = Callable[[LLMConfig], dict[str, Any]]
++
++
++@dataclass(frozen=True)
++class Dialect:
++    fast: Extra  # added to a request for an action: no thinking, or as little as the model allows
++    check: Extra  # added to a request for a check: a little thinking
++    schema: bool = False  # the server holds an answer to a JSON schema; without it a wrong form is asked for again
++    two_openings: bool = False  # a prompt with thinking begins differently, so both are warmed after a rollover
++    thousandths: bool = False  # it gives places in thousandths of the picture (thousandths.py)
++    stays_open: bool = False  # one conversation lives in the engine, and what is new goes into it at any time (live.py)
++
++
++def _template(**kwargs: Any) -> dict[str, Any]:
++    return {"chat_template_kwargs": kwargs}
++
++
++def _qwen_check(cfg: LLMConfig) -> dict[str, Any]:
++    effort = cfg.reflect_reasoning_effort
++    return {"reasoning_effort": effort, **_template(enable_thinking=True, reasoning_effort=effort)}
++
++
++def _gemini_fast(cfg: LLMConfig) -> dict[str, Any]:
++    """Thinking cannot be switched off. The other models refuse `minimal` with an error (tried on 2026-12-24)."""
++    least = "minimal" if re.search(r"helium|flash-lite|3-flash", cfg.model.lower()) else "low"
++    return {"reasoning_effort": least}
++
++
++PLAIN = Dialect(fast=lambda cfg: {}, check=lambda cfg: {})
++_QWEN: dict[str, Any] = {"fast": lambda cfg: _template(enable_thinking=False), "check": _qwen_check}
++_TABLE = {
++    "qwen4": Dialect(**_QWEN, schema=True),
++    "qwen4_live": Dialect(**_QWEN, schema=True, stays_open=True),
++    # DeepSeek on a server of one's own
++    "deepseek": Dialect(
++        fast=lambda cfg: _template(enable_thinking=False, thinking_mode="chat"),
++        check=lambda cfg: _template(enable_thinking=True, thinking_mode="thinking", reasoning_effort=cfg.reflect_reasoning_effort),
++        two_openings=True,
++    ),
++    # DeepSeek's own service. It ignores the switch above and then thinks before every action.
++    "deepseek_api": Dialect(
++        fast=lambda cfg: {"thinking": {"type": "disabled"}},
++        check=lambda cfg: {"thinking": {"type": "enabled"}, "reasoning_effort": cfg.reflect_reasoning_effort},
++    ),
++    "gemini": Dialect(fast=_gemini_fast, check=lambda cfg: {"reasoning_effort": cfg.reflect_reasoning_effort}, schema=True),
++    "gemini_1000": Dialect(fast=_gemini_fast, check=lambda cfg: {"reasoning_effort": cfg.reflect_reasoning_effort}, schema=True, thousandths=True),
++    "openai": PLAIN,
++    "openai_realtime": PLAIN,
++    "gemini_live": PLAIN,
++}
++
++
++def dialect_of(cfg: LLMConfig) -> Dialect:
++    return _TABLE.get((cfg.dialect or "").strip().lower(), Dialect(**_QWEN))
+diff --git a/src/skydive_agent/llm/live.py b/src/skydive_agent/llm/live.py
+new file mode 100644
+index 0000000..4b25489
+--- /dev/null
++++ b/src/skydive_agent/llm/live.py
+@@ -0,0 +1,260 @@
++"""One conversation that stays open in the engine, for the local Qwen4 behind desk-next/stream_server.py (dialect `qwen4_live`).
++
++The shell still hands over its whole message list with every question. Only what the engine has not read yet is sent. The screen
++is read while the user is still speaking, and words that come while an answer is being written go into it at once. When the memory
++was shortened or changed, the conversation is opened again from it. If anything fails, that question goes the ordinary way.
++With any other dialect every question goes the ordinary way, so the model can be switched between two questions.
++"""
++from __future__ import annotations
++
++import asyncio
++import base64
++import hashlib
++import json
++import time
++import uuid
++from collections.abc import AsyncIterator
++from contextlib import aclosing
++from typing import Any
++
++import httpx
++
++from .client import _CHECK_SCHEMA, Cut, LLMCallResult, UnifiedDualModeLLM, _has_the_form
++from .dialects import dialect_of
++
++_FAILURES = (httpx.HTTPError, RuntimeError, ValueError)
++_SAME_SCREEN = "(The screen is still exactly the last screenshot above.)"
++_GONE = "(an older screenshot, no longer shown)"
++_AHEAD = "[The screen while the user begins to speak]"
++OPENED_WITH = 4  # pictures a conversation starts with when it is opened from the memory; each costs the engine 0.4 to 0.8 s
++
++
++def _key(message: dict[str, Any]) -> str:
++    return hashlib.sha256(json.dumps([message["role"], message["content"]], ensure_ascii=False).encode("utf-8")).hexdigest()
++
++
++def _picture(part: dict[str, Any]) -> str:
++    return part["image_url"]["url"].split(",", 1)[1]
++
++
++class LiveLLM(UnifiedDualModeLLM):
++    def __init__(self, *args: Any, **kwargs: Any):
++        super().__init__(*args, **kwargs)
++        self._live_id: str | None = None
++        self._sent: list[str] = []  # keys of the messages the engine holds
++        self._own: str | None = None  # the engine's last answer, until the memory hands it back
++        self._ahead: bytes | None = None  # a screenshot the engine has read before the message that will contain it
++        self._lock = asyncio.Lock()
++        self._closing: asyncio.Future[None] | None = None
++        self._home: tuple[str, dict[str, str], str] = ("", {}, "")  # where the conversation is: the settings may have changed since
++
++    def for_session(self, session_id: str) -> "LiveLLM":
++        return LiveLLM(self.cfg, http_client=self._client, session_id=session_id)
++
++    @property
++    def reads_ahead(self) -> bool:  # type: ignore[override]
++        return dialect_of(self.cfg).stays_open
++
++    # ------------------------------------------------------------------ what the engine holds
++    async def _post(self, op: str, **fields: Any) -> dict[str, Any]:
++        resp = await self._client.post(self._endpoint(), headers=self._headers(), json=self._body(op, fields))
++        if resp.status_code >= 400:
++            raise RuntimeError(f"live session {op}: HTTP {resp.status_code}: {resp.text[:200]}")
++        return resp.json()
++
++    def _body(self, op: str, fields: dict[str, Any]) -> dict[str, Any]:
++        return {"model": self.cfg.model, "messages": [], "live_session": self._live_id, "op": op, **fields}
++
++    def _turn(self, message: dict[str, Any], pictures: bool = True) -> dict[str, Any]:
++        content = message["content"]
++        if isinstance(content, str):
++            return {"role": message["role"], "parts": [{"text": content}]}
++        parts = []
++        for part in content:
++            if part["type"] == "text":
++                parts.append({"text": part["text"]})
++            elif not pictures:
++                parts.append({"text": _GONE})
++            elif self._ahead is not None and base64.b64decode(_picture(part)) == self._ahead:
++                parts.append({"text": _SAME_SCREEN})
++            else:
++                parts.append({"image": _picture(part)})
++                self._ahead = None
++        return {"role": message["role"], "parts": parts}
++
++    async def _news_for_engine(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
++        """The turns the engine has not read; opens the conversation (again) when these messages do not continue it."""
++        if not self._goes_on(messages):
++            await self._open(messages[:-1])
++        keys, own = [_key(m) for m in messages[1:]], self._own
++        news, turns = messages[1 + len(self._sent) :], []
++        if own is not None and news and news[0]["role"] == "assistant":
++            kept, news = str(news[0]["content"]).strip(), news[1:]
++            if kept not in (own.strip(), "noop"):
++                turns.append({"role": "user", "parts": [{"text": f"[What was carried out of your last reply]\n{kept}"}]})
++        turns += [self._turn(m) for m in news]
++        self._sent, self._own = keys, None
++        return turns
++
++    def _goes_on(self, messages: list[dict[str, Any]]) -> bool:
++        return self._live_id is not None and [_key(m) for m in messages[1 : 1 + len(self._sent)]] == self._sent
++
++    async def _open(self, messages: list[dict[str, Any]]) -> None:
++        self._forget()
++        self._live_id, self._home = uuid.uuid4().hex, (self._endpoint(), self._headers(), self.cfg.model)
++        shown = [n for n, m in enumerate(messages) if not isinstance(m["content"], str)][-OPENED_WITH:]
++        turns = [self._turn(m, pictures=n in shown) for n, m in enumerate(messages)][1:]
++        try:
++            await self._post("open", system=messages[0]["content"], turns=turns)
++        except BaseException:  # stopped halfway: nobody knows what it holds
++            self._forget()
++            raise
++        self._sent = [_key(m) for m in messages[1:]]
++
++    def _forget(self) -> None:
++        """The next question opens a new conversation; the engine is told in the background."""
++        if self._live_id is not None:
++            self._closing = asyncio.ensure_future(self._close(*self._home, self._live_id))
++        self._live_id, self._sent, self._own, self._ahead = None, [], None, None
++
++    async def _close(self, url: str, headers: dict[str, str], model: str, name: str) -> None:
++        try:
++            await self._client.post(url, headers=headers, timeout=5.0, json={"model": model, "messages": [], "live_session": name, "op": "close"})
++        except (httpx.HTTPError, RuntimeError):
++            pass  # the engine is gone, and the conversation with it
++
++    def _give_up(self, exc: Exception) -> None:
++        print(f"[LIVE SESSION] {type(exc).__name__}: {str(exc)[:200]} -> ordinary request", flush=True)
++        self._forget()
++
++    # ------------------------------------------------------------------ questions
++    async def _act(self, messages: list[dict[str, Any]], **options: Any) -> AsyncIterator[dict[str, Any]]:
++        """Events of one answer. However it ends, `_own` holds what the engine wrote."""
++        turns = await self._news_for_engine(messages)
++        self._own, begun, done, thought = "", False, False, 0
++        body = self._body("act", {"turns": turns, **options})
++        self._answering = True
++        try:
++            async with self._client.stream("POST", self._endpoint(), headers=self._headers(), json=body) as resp:
++                if resp.status_code >= 400:
++                    raise RuntimeError((await resp.aread()).decode("utf-8", errors="replace")[:300])
++                begun = True
++                async for line in resp.aiter_lines():
++                    if not line.startswith("data:"):
++                        continue
++                    event = json.loads(line[5:])
++                    if "revised" in event:
++                        event["cut"] = Cut(event["said"])
++                    self._own += event.get("text", "")
++                    thought += "thinking" in event  # one event is one token, but for letters made of several
++                    if event.get("done"):
++                        done = True
++                        self._note_usage(event, thought)
++                    yield event
++            if not done:
++                raise RuntimeError("the answer ended early")
++        finally:
++            self._answering = False
++            if not begun:  # stopped while waiting for the engine: it may never have got these turns
++                self._forget()
++
++    def _note_usage(self, event: dict[str, Any], thought: int) -> None:
++        self.last_usage = {
++            "prompt_tokens": event["tokens"] - event["written"],
++            "completion_tokens": event["written"],
++            "total_tokens": event["tokens"],
++            "prompt_tokens_details": {"cached_tokens": event["reused"] or 0},
++            "completion_tokens_details": {"reasoning_tokens": thought},
++        }
++
++    async def take_in(self, text: str) -> bool:
++        if self._live_id is None or not self.reads_ahead:
++            return await super().take_in(text)
++        if not self._answering:
++            return False
++        try:
++            return bool((await self._post("push", text=text, interrupts=True, while_writing=True))["queued"])
++        except _FAILURES as exc:
++            print(f"[LIVE SESSION] words: {exc}", flush=True)
++            return False
++
++    async def _stream_with_news(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
++        async with self._lock:
++            if self.reads_ahead:
++                started, self.last_usage, self.last_ttft_ms = time.perf_counter(), {}, None
++                try:
++                    async with aclosing(self._act(messages, max_tokens=self.cfg.action_max_tokens, temperature=0.1)) as events:
++                        async for event in events:
++                            piece = event.get("cut") or event.get("text")
++                            if piece and self.last_ttft_ms is None:
++                                self.last_ttft_ms = (time.perf_counter() - started) * 1000.0
++                            if "cut" in event:
++                                self._own += event["cut"]
++                            if piece:
++                                yield piece
++                    return
++                except _FAILURES as exc:
++                    if self.last_ttft_ms is not None:
++                        raise
++                    self._give_up(exc)
++            else:
++                self._forget()
++        async for piece in super()._stream_with_news(messages):
++            yield piece
++
++    async def _check_with_news(self, messages: list[dict[str, Any]]) -> LLMCallResult:
++        async with self._lock:
++            if self.reads_ahead:
++                started, thought, taken = time.perf_counter(), "", 0
++                try:
++                    ask = {"think": True, "schema": _CHECK_SCHEMA, "max_tokens": self.cfg.reflect_max_tokens, "temperature": 0.2}
++                    async with aclosing(self._act(messages, **ask)) as events:
++                        async for event in events:
++                            if "cut" in event:
++                                self._own, thought, taken = "", "", taken + event["cut"].count
++                            thought += event.get("thinking", "")
++                    content = (self._own or "").strip()
++                    if _has_the_form(content, messages):
++                        return LLMCallResult(content, thought.strip(), (time.perf_counter() - started) * 1000.0, usage=dict(self.last_usage), taken=taken)
++                    raise ValueError("the check was not in its form")
++                except _FAILURES as exc:
++                    self._give_up(exc)
++            else:
++                self._forget()
++        return await super()._check_with_news(messages)
++
++    async def prefill_cache(self, messages: list[dict[str, Any]]) -> float:
++        if not self.reads_ahead:
++            return await super().prefill_cache(messages)
++        async with self._lock:
++            started = time.perf_counter()
++            await self._open(messages)
++            return (time.perf_counter() - started) * 1000.0
++
++    async def read_ahead(self, messages: list[dict[str, Any]], image: bytes) -> bool:
++        """Let the model read the screen now, before the request it belongs to is complete."""
++        if not self.reads_ahead:
++            return False
++        async with self._lock:
++            if self._ahead == image and self._goes_on(messages):
++                return True
++            try:
++                if not self._goes_on(messages):
++                    await self._open(messages)
++                turns = await self._news_for_engine(messages)
++                shown = {"role": "user", "parts": [{"text": _AHEAD}, {"image": base64.b64encode(image).decode("ascii")}]}
++                await self._post("extend", turns=[*turns, shown])
++                self._ahead = image
++                return True
++            except _FAILURES as exc:
++                self._give_up(exc)
++                return False
++            except asyncio.CancelledError:
++                self._forget()
++                raise
++
++    async def release_remote_session(self) -> None:
++        self._forget()
++        if self._closing is not None:
++            await self._closing
++        await super().release_remote_session()
+diff --git a/src/skydive_agent/llm/thousandths.py b/src/skydive_agent/llm/thousandths.py
+new file mode 100644
+index 0000000..f37ca0d
+--- /dev/null
++++ b/src/skydive_agent/llm/thousandths.py
+@@ -0,0 +1,96 @@
++"""For models that give places in thousandths of the picture whatever they are told, like Gemini 3.x Flash-Lite.
++
++What goes to the model is rewritten from pixels to thousandths, and its answer back. So the shell, its log, the executor and the
++rules about private windows know pixels only.
++"""
++from __future__ import annotations
++
++import json
++import re
++from collections.abc import Callable
++from typing import Any
++
++Size = tuple[int, int]
++_NUMBER = r"-?\d+(?:\.\d+)?"
++_ALL_PAIRS = ("drag", "stroke", "pen", "marker")
++_ONE_PAIR = ("double_click", "right_click", "click", "move", "mouse_down", "mouse_up", "scroll", "label")
++_ROUND = ("circle", "ellipse")
++_COMMAND = re.compile(rf"\b({'|'.join((*_ALL_PAIRS, *_ONE_PAIR, *_ROUND))})((?:[ \t]*[ \t,][ \t]*{_NUMBER}(?!\w|\.\d)){{2,}})")  # two at least: "move 200 files" is no place
++_NAMED = re.compile(r"\b([Xx] ?= ?)(\d+)(,? ?[Yy] ?= ?)(\d+)")  # how plans put it
++_LANDED = re.compile(r"(landing point )(\d+), (\d+)")
++_SIZE = re.compile(r"Screenshot resolution: (\d+)x(\d+) pixels|\((\d+)x(\d+) px")
++_WORDS = (
++    (re.compile(r"Screenshot resolution: \d+x\d+ pixels \(X in 0\.\.\d+, Y in 0\.\.\d+\)"),
++     "Places on the screenshot are given in thousandths of its width and height (X in 0..1000, Y in 0..1000)"),
++    (re.compile(r"\(\d+x\d+ px; use pixel coordinates X in 0\.\.\d+, Y in 0\.\.\d+\)"), "(X in 0..1000, Y in 0..1000)"),
++    (re.compile(r" \(\d+x\d+ px\)"), ""),
++    (re.compile(r"\*\*exact screenshot pixel coordinates\*\* matching the resolution `W×H` stated with each screenshot \(`0 0` = top-left corner, `W H` = bottom-right corner\)"),
++     "**thousandths of the screenshot's width and height** (`0 0` = top-left corner, `1000 1000` = bottom-right corner)"),
++    (re.compile(r"are exact image pixel coordinates matching the latest screenshot's `W×H` resolution"), "are thousandths (0..1000) of the latest screenshot's width and height"),
++    (re.compile(r"exact pixel coordinates"), "exact coordinates"),
++)
++
++
++def _scaled(text: str, fx: float, fy: float, fr: float) -> str:
++    """`fr`: for the radius of a circle."""
++    def command(m: re.Match[str]) -> str:
++        verb, numbers = m[1], [float(n) for n in re.findall(_NUMBER, m[2])]
++        if verb in _ALL_PAIRS:
++            by = [fx if n % 2 == 0 else fy for n in range(len(numbers))]
++        elif verb == "ellipse":
++            by = [fx, fy, fx, fy]
++        elif verb == "circle":
++            by = [fx, fy, fr]
++        else:
++            by = [fx, fy]
++        by += [1.0] * (len(numbers) - len(by))
++        return f"{verb} " + " ".join(f"{round(n * f)}" if f != 1.0 else f"{n:g}" for n, f in zip(numbers, by))
++
++    text = _COMMAND.sub(command, text)
++    text = _NAMED.sub(lambda m: f"{m[1]}{round(int(m[2]) * fx)}{m[3]}{round(int(m[4]) * fy)}", text)
++    return _LANDED.sub(lambda m: f"{m[1]}{round(int(m[2]) * fx)}, {round(int(m[3]) * fy)}", text)
++
++
++def to_pixels(text: str, size: Size) -> str:
++    return _scaled(text, size[0] / 1000, size[1] / 1000, min(size) / 1000)
++
++
++def _in_the_plan(answer: str, change: Callable[[str], str]) -> str:
++    """Of a check only the plan speaks of places; a command for the shell stays as it is."""
++    try:
++        found = json.loads(answer)
++    except ValueError:
++        return answer
++    if not isinstance(found, dict) or not isinstance(found.get("next_action_plan"), str):
++        return answer
++    return json.dumps({**found, "next_action_plan": change(found["next_action_plan"])}, ensure_ascii=False)
++
++
++def plan_to_pixels(answer: str, size: Size) -> str:
++    return _in_the_plan(answer, lambda plan: to_pixels(plan, size))
++
++
++def to_model(text: str, size: Size | None) -> str:
++    if size is not None:
++        text = _scaled(text, 1000 / size[0], 1000 / size[1], 1000 / min(size))
++    for found, instead in _WORDS:
++        text = found.sub(instead, text)
++    return text
++
++
++def for_model(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], Size | None]:
++    """The conversation in thousandths, and the size of the newest screenshot."""
++    size: Size | None = None
++    out = []
++    for message in messages:
++        content = message.get("content")
++        texts = [content] if isinstance(content, str) else [p["text"] for p in content or [] if p.get("type") == "text"]
++        for found in (m for text in texts for m in _SIZE.finditer(text)):
++            size = (int(found[1] or found[3]), int(found[2] or found[4]))
++        if isinstance(content, str) and message.get("role") == "assistant" and content.lstrip().startswith("{"):
++            out.append({**message, "content": _in_the_plan(content, lambda plan, size=size: to_model(plan, size))})
++        elif isinstance(content, str):
++            out.append({**message, "content": to_model(content, size)})
++        else:
++            out.append({**message, "content": [{**p, "text": to_model(p["text"], size)} if p.get("type") == "text" else p for p in content or []]})
++    return out, size
+diff --git a/src/skydive_agent/talk_panel.py b/src/skydive_agent/talk_panel.py
+index c12f160..4953a2c 100644
+--- a/src/skydive_agent/talk_panel.py
++++ b/src/skydive_agent/talk_panel.py
+@@ -38,7 +38,7 @@ def doing(what: str, text: str) -> str:
+     if what == "action":
+         verb, _, rest = line.partition(" ")
+         return "" if verb in TOLD_ELSEWHERE else f"{VERBS.get(verb, verb)} {rest.removesuffix(' left')}".strip()
+-    return {"command": "运行命令：", "plan": "打算：", "failed": "没做成："}.get(what, "") + line
++    return {"command": "运行命令：", "plan": "打算：", "failed": "没做成：", "brain": "现在回答的是："}.get(what, "") + line
+ 
+ 
+ class TalkPanel:
+diff --git a/tests/test_models.py b/tests/test_models.py
+new file mode 100644
+index 0000000..82ff421
+--- /dev/null
++++ b/tests/test_models.py
+@@ -0,0 +1,435 @@
++"""One shell for every model: what each wants differently, words that go into an answer while it is written, and the switch."""
++from __future__ import annotations
++
++import asyncio
++import json
++
++import httpx
++import pytest
++from starlette.testclient import TestClient
++from starlette.websockets import WebSocketDisconnect
++
++from skydive_agent.agent.runtime import SkyDiveRuntime
++from skydive_agent.api.brains import read_brains
++from skydive_agent.api.server import create_app
++from skydive_agent.config import AppConfig, LLMConfig
++from skydive_agent.llm.client import Cut, UnifiedDualModeLLM
++from skydive_agent.llm.live import _SAME_SCREEN, LiveLLM
++from skydive_agent.llm.thousandths import for_model, plan_to_pixels, to_model, to_pixels
++from tests_command import answer
++
++HERE = "http://127.0.0.1:9/v1"
++CHECK = "[MODE: LOW_THINK_REFLECT]\nIs it done?"
++FORM = {"task_completed": True, "should_continue": False, "next_action_plan": "", "command": ""}
++LIST = [
++    {"name": "qwen", "title": "千问", "dialect": "qwen4", "base_url": HERE, "model": "q"},
++    {"name": "live", "title": "千问·流式", "dialect": "qwen4_live", "base_url": HERE, "model": "q"},
++    {"name": "far", "title": "DeepSeek", "dialect": "deepseek_api", "base_url": "https://api.deepseek.com/v1", "model": "d", "api_key": "sk-very-secret-1"},
++]
++
++
++def user(text: str, picture: str | None = None) -> dict:
++    if picture is None:
++        return {"role": "user", "content": text}
++    return {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + picture}}, {"type": "text", "text": text}]}
++
++
++def sse(*pieces: str) -> str:
++    return "".join("data: " + json.dumps({"choices": [{"delta": {"content": p}}]}) + "\n\n" for p in pieces) + "data: [DONE]\n\n"
++
++
++def client(engine, kind=UnifiedDualModeLLM, **cfg):
++    return kind(LLMConfig(**{"base_url": HERE, "dialect": "qwen4", "model": "m", **cfg}), http_client=httpx.AsyncClient(transport=httpx.MockTransport(engine)))
++
++
++# ------------------------------------------------------------------ what each model is asked
++@pytest.mark.parametrize(("dialect", "model", "fast", "check"), [
++    ("qwen4", "q", {"chat_template_kwargs": {"enable_thinking": False}}, {"reasoning_effort": "low", "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "low"}}),
++    ("deepseek_api", "deepseek-flash", {"thinking": {"type": "disabled"}}, {"thinking": {"type": "enabled"}, "reasoning_effort": "low"}),
++    ("gemini", "gemini-helium", {"reasoning_effort": "minimal"}, {"reasoning_effort": "low"}),
++    ("gemini", "gemini-3.8-flash", {"reasoning_effort": "low"}, {"reasoning_effort": "low"}),
++    ("gemini_1000", "gemini-3.5-flash-lite", {"reasoning_effort": "minimal"}, {"reasoning_effort": "low"}),
++])
++def test_thinking_is_switched_the_way_the_model_knows(dialect, model, fast, check):
++    llm = UnifiedDualModeLLM(LLMConfig(dialect=dialect, model=model, base_url=HERE))
++    switches = ("chat_template_kwargs", "thinking", "reasoning_effort")
++    assert {k: v for k, v in llm.build_fast_action_payload([user("x")]).items() if k in switches} == fast
++    assert {k: v for k, v in llm.build_low_reflect_payload([user(CHECK)]).items() if k in switches} == check
++
++
++def test_a_check_in_the_wrong_form_is_asked_for_once_more():
++    """DeepSeek sometimes answers with a tool call of its own; the task used to end there."""
++    asked = []
++
++    def engine(request):
++        asked.append(json.loads(request.content))
++        return httpx.Response(200, json={"choices": [{"message": {"content": "<|DSML|function_calls>" if len(asked) == 1 else json.dumps(FORM)}}]})
++    res = asyncio.run(client(engine, dialect="deepseek_api").reflect_low_thinking([user(CHECK)]))
++    assert json.loads(res.content) == FORM and len(asked) == 2
++    assert asked[1]["thinking"] == {"type": "disabled"} and "DSML" not in json.dumps(asked[1])
++
++
++# ------------------------------------------------------------------ places in thousandths
++def test_a_model_that_counts_in_thousandths_never_meets_a_pixel_and_the_shell_never_a_thousandth():
++    asked = []
++
++    def engine(request):
++        asked.append(json.loads(request.content))
++        if asked[-1]["stream"]:
++            return httpx.Response(200, text=sse("click 58", "3 516 left\nscroll 500 500", " 0 300\n", 'type "a 5 5"\ncli', "ck 1000 1000"))
++        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({**FORM, "next_action_plan": "click 583 516"})}}]})
++    llm = client(engine, dialect="gemini_1000")
++    said = "Screenshot resolution: 1920x804 pixels (X in 0..1920, Y in 0..804).\nPrevious action: click 960 402 left"
++
++    async def go():
++        lines = "".join([p async for p in llm.stream_fast_action([user(said)])])
++        return lines, await llm.reflect_low_thinking([user(CHECK + "\n" + said)])
++    lines, check = asyncio.run(go())
++    assert lines == 'click 1119 415 left\nscroll 960 402 0 300\ntype "a 5 5"\nclick 1920 804'
++    assert json.loads(check.content)["next_action_plan"] == "click 1119 415"
++    assert all("click 500 500" in b["messages"][-1]["content"] and "1920" not in b["messages"][-1]["content"] for b in asked)
++
++
++def test_every_kind_of_place_is_translated_and_nothing_else():
++    size = (2000, 1000)
++    assert to_pixels("drag 100 100 900 900", size) == "drag 200 100 1800 900"
++    assert to_pixels("circle 500 500 100 color=coral width=4", size) == "circle 1000 500 100 color=coral width=4"
++    assert to_pixels("wait 500\npress F5\nsay \"at 12 30\"", size) == "wait 500\npress F5\nsay \"at 12 30\""
++    assert for_model([user("no picture yet")]) == ([user("no picture yet")], None)
++    assert to_pixels("click 500, 300", size) == "click 1000 300" and to_pixels("move 200 files", size) == "move 200 files"
++    assert to_pixels("The box is at X=162, Y=149.", size) == "The box is at X=324, Y=149."
++    assert to_model(to_pixels("circle 500 500 100", size), size) == "circle 500 500 100"
++
++
++def test_in_a_check_only_the_plan_speaks_of_places():
++    check = {**FORM, "next_action_plan": "click 500 300", "command": "echo click 500 300"}
++    seen = json.loads(plan_to_pixels(json.dumps(check), (2000, 1000)))
++    assert seen == {**check, "next_action_plan": "click 1000 300"}
++    back = for_model([user("Screenshot resolution: 2000x1000 pixels"), {"role": "assistant", "content": json.dumps(seen)}])[0]
++    assert json.loads(back[1]["content"]) == check
++    assert plan_to_pixels("not JSON: click 500 300", (2000, 1000)) == "not JSON: click 500 300"
++
++
++# ------------------------------------------------------------------ words that come while an answer is written
++def test_words_go_into_the_answer_that_is_being_written():
++    asked = []
++
++    class Slow(httpx.AsyncByteStream):
++        async def __aiter__(self):
++            yield sse("click 1 1\n").removesuffix("data: [DONE]\n\n").encode()
++            await asyncio.sleep(30)
++
++    async def engine(request):
++        asked.append(json.loads(request.content)["messages"])
++        return httpx.Response(200, stream=Slow()) if len(asked) == 1 else httpx.Response(200, text=sse("click 2 2\n"))
++
++    async def go():
++        llm, got = client(engine), []
++        assert await llm.take_in("too early") is False
++        async for piece in llm.stream_fast_action([user("the blue one")]):
++            got.append(piece)
++            if len(got) == 1:
++                assert await llm.take_in("no, the red one")
++        assert await llm.take_in("too late") is False
++        return got
++    got = asyncio.run(asyncio.wait_for(go(), 10))
++    assert got[0] == "click 1 1\n" and isinstance(got[1], Cut) and got[1].count == 1 and got[2] == "click 2 2\n"
++    assert [m["role"] for m in asked[1]] == ["user", "assistant", "user"] and "click 1 1" in asked[1][1]["content"] and asked[1][2]["content"] == "no, the red one"
++
++
++def test_words_come_before_a_piece_that_is_ready_at_the_same_moment():
++    async def go():
++        llm = client(lambda request: httpx.Response(200))
++        llm._begin_answer()
++
++        async def piece():
++            assert await llm.take_in("not that one")
++            return "click 1 1\n"
++        return await llm._or_news(piece())
++    assert asyncio.run(go()) is None
++
++
++def test_only_what_was_chosen_with_the_last_words_is_carried_out(tmp_path):
++    class Live:
++        last_usage, last_ttft_ms, n = {}, None, 0
++
++        async def stream_fast_action(self, messages):
++            self.n += 1
++            if self.n > 1:
++                yield 'done "ok"\n'
++                return
++            await rt._while_running("不对，是右边那个", "voice")
++            yield "click 10 10\n"
++            await asyncio.sleep(0.05)
++            yield Cut(1)
++            yield "click 90 90\n"
++
++        async def reflect_low_thinking(self, messages):
++            from skydive_agent.llm.client import LLMCallResult
++            return LLMCallResult(json.dumps(answer(done=True)), "", 1.0)
++
++        async def aclose(self):
++            pass
++    cfg, done = AppConfig(), []
++    cfg.context.runs_dir, cfg.agent.dry_run, cfg.agent.reflect_mode = str(tmp_path), True, "always"
++    rt = SkyDiveRuntime(cfg, llm=Live())
++
++    async def go():
++        rt.on_event(lambda e: done.append(e.data["raw"]) if e.type == "action.result" else None)
++        await rt.submit_text("点左边的按钮", wait=True)
++        await rt.aclose()
++    asyncio.run(asyncio.wait_for(go(), 20))
++    assert [line for line in done if "click" in line] == ["click 90 90"]
++
++
++# ------------------------------------------------------------------ the conversation that stays open in the engine
++class Engine:
++    """Behind desk-next/stream_server.py: one conversation, its turns, and answers in the order given."""
++
++    def __init__(self, *answers, broken=()):
++        self.answers, self.broken, self.ops, self.turns, self.words, self.plain = list(answers), broken, [], [], asyncio.Event(), 0
++        self.met: list[tuple[str, str | None, str | None]] = []  # which computer was asked what, with which key
++
++    async def __call__(self, request):
++        body = json.loads(request.content)
++        op = body.get("op")
++        self.met.append((request.url.host, op, request.headers.get("authorization")))
++        if op is None:
++            self.plain += 1
++            return httpx.Response(200, text=sse("noop\n")) if body["stream"] else httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(FORM)}}]})
++        self.ops.append((op, body))
++        if op in self.broken:
++            return httpx.Response(500, text="out of memory")
++        if op == "open":
++            self.turns = []
++        self.turns += body.get("turns") or []
++        if op == "push":
++            self.words.set()
++        return httpx.Response(200, stream=self.Reply(self, self.answers.pop(0))) if op == "act" else httpx.Response(200, json={"ok": True, "queued": True})
++
++    class Reply(httpx.AsyncByteStream):
++        def __init__(self, engine, pieces):
++            self.engine, self.pieces = engine, pieces
++
++        async def __aiter__(self):
++            for piece in self.pieces:
++                if piece == "WORDS":
++                    await self.engine.words.wait()
++                    piece = {"revised": 1, "said": 1}
++                yield ("data: " + json.dumps(piece if isinstance(piece, dict) else {"text": piece}) + "\n\n").encode()
++            yield ("data: " + json.dumps({"done": True, "tokens": 100, "written": 5, "reused": 90}) + "\n\n").encode()
++
++
++async def whole(llm, messages) -> str:
++    return "".join([p async for p in llm.stream_fast_action(messages)])
++
++
++def live(engine, **cfg):
++    return client(engine, LiveLLM, dialect="qwen4_live", **cfg)
++
++
++SYSTEM = {"role": "system", "content": "s"}
++
++
++def test_the_engine_gets_only_what_is_new():
++    engine = Engine(["click 1 1\n"], ["click 2 2\n"])
++
++    async def go():
++        llm, asked = live(engine), [SYSTEM, user("first", "AAAA")]
++        first = await whole(llm, asked)
++        asked += [{"role": "assistant", "content": first.strip()}, user("second", "BBBB")]
++        return await whole(llm, asked), llm.last_usage
++    second, usage = asyncio.run(go())
++    assert second == "click 2 2\n" and usage["prompt_tokens_details"]["cached_tokens"] == 90
++    assert [op for op, _ in engine.ops] == ["open", "act", "act"]
++    assert engine.ops[2][1]["turns"] == [{"role": "user", "parts": [{"image": "BBBB"}, {"text": "second"}]}]
++
++
++def test_what_was_not_carried_out_is_told_and_a_shortened_memory_opens_it_again():
++    engine = Engine(["click 1 1\nclick 9 9\n"], ["noop\n"], ["noop\n"])
++
++    async def go():
++        llm = live(engine)
++        await whole(llm, [SYSTEM, user("a")])
++        await whole(llm, [SYSTEM, user("a"), {"role": "assistant", "content": "click 1 1"}, user("b")])
++        await whole(llm, [SYSTEM, user("summary"), user("c")])
++        await llm.aclose()
++    asyncio.run(go())
++    assert "carried out" in engine.ops[2][1]["turns"][0]["parts"][0]["text"] and "click 9 9" not in str(engine.ops[2][1]["turns"])
++    assert [op for op, _ in engine.ops].count("open") == 2 and [op for op, _ in engine.ops].count("close") == 2
++
++
++def test_the_screen_is_read_while_the_user_speaks_and_not_sent_twice():
++    import base64
++    picture = b"jpeg bytes"
++    engine = Engine(["click 1 1\n"])
++
++    async def go():
++        llm = live(engine)
++        assert await llm.read_ahead([SYSTEM], picture) and await llm.read_ahead([SYSTEM], picture)
++        await whole(llm, [SYSTEM, user("press it", base64.b64encode(picture).decode())])
++    asyncio.run(go())
++    assert [op for op, _ in engine.ops] == ["open", "extend", "act"]
++    assert engine.ops[2][1]["turns"] == [{"role": "user", "parts": [{"text": _SAME_SCREEN}, {"text": "press it"}]}]
++
++
++def test_words_go_into_the_open_conversation_and_a_check_counts_them():
++    engine = Engine(["click 1 1\n", "WORDS", "click 2 2\n"], [{"thinking": "hm"}, '{"task_', "WORDS", json.dumps(FORM)])
++
++    async def go():
++        llm, got = live(engine), []
++        async for piece in llm.stream_fast_action([SYSTEM, user("a")]):
++            got.append(piece)
++            if len(got) == 1:
++                assert await llm.take_in("no, the other")
++        engine.words.clear()
++        job = asyncio.create_task(llm.reflect_low_thinking([SYSTEM, user("a"), {"role": "assistant", "content": "x"}, user(CHECK)]))
++        while [op for op, _ in engine.ops].count("act") < 2:
++            await asyncio.sleep(0.01)
++        await asyncio.sleep(0.05)
++        assert await llm.take_in("and this")
++        return got, await job
++    got, check = asyncio.run(asyncio.wait_for(go(), 10))
++    assert isinstance(got[1], Cut) and got[1].count == 1 and got[2] == "click 2 2\n"
++    assert json.loads(check.content) == FORM and check.taken == 1 and engine.plain == 0
++    assert all(b["while_writing"] for op, b in engine.ops if op == "push")
++
++
++def test_the_engine_says_how_many_sentences_are_in_the_new_answer():
++    engine = Engine(["click 1 1\n", {"revised": 1, "said": 2}, "click 2 2\n"])
++
++    async def go():
++        return [p async for p in live(engine).stream_fast_action([SYSTEM, user("a")])]
++    assert [p.count for p in asyncio.run(go()) if isinstance(p, Cut)] == [2]
++
++
++def test_the_open_conversation_is_closed_where_it_was_opened():
++    """After a switch the settings name another computer and another key."""
++    engine = Engine(["noop\n"])
++
++    async def go():
++        llm = live(engine, api_key_value="key-of-here")
++        await whole(llm, [SYSTEM, user("a")])
++        llm.cfg.dialect, llm.cfg.base_url, llm.cfg.api_key_value = "deepseek_api", "https://far.example/v1", "key-of-there"
++        await whole(llm, [SYSTEM, user("b")])
++        await llm.aclose()
++    asyncio.run(go())
++    here, there = ("127.0.0.1", "Bearer key-of-here"), ("far.example", "Bearer key-of-there")
++    assert {(host, key) for host, op, key in engine.met if op is not None} == {here}
++    assert [(host, key) for host, op, key in engine.met if op is None] == [there]
++
++
++def test_when_the_engine_refuses_the_question_goes_the_ordinary_way():
++    engine = Engine(broken=("open",))
++    assert asyncio.run(whole(live(engine), [SYSTEM, user("a")])) == "noop\n" and engine.plain == 1
++
++
++def test_with_another_dialect_the_open_conversation_is_not_used():
++    engine = Engine(["noop\n"])
++
++    async def go():
++        llm = live(engine)
++        await whole(llm, [SYSTEM, user("a")])
++        llm.cfg.dialect = "qwen4"
++        await whole(llm, [SYSTEM, user("a"), {"role": "assistant", "content": "noop"}, user("b")])
++        assert not llm.reads_ahead and await llm.read_ahead([SYSTEM], b"x") is False
++        await llm.aclose()
++    asyncio.run(go())
++    assert [op for op, _ in engine.ops] == ["open", "act", "close"] and engine.plain == 1
++
++
++# ------------------------------------------------------------------ the switch
++def test_the_switch(tmp_path):
++    cfg = AppConfig()
++    cfg.context.runs_dir, cfg.agent.dry_run = str(tmp_path), True
++    rt = SkyDiveRuntime(cfg)
++    rt.memory.append_user("something private")
++    rt.history.log_user_input("something private", source="voice")
++    with TestClient(create_app(cfg, runtime=rt)) as web:
++        assert web.get("/v1/brains").json() == {"brains": [], "now": None}
++        first = web.post("/v1/brains", json={"brains": LIST, "use": "qwen"})
++        assert first.status_code == 200 and "sk-very" not in first.text and first.json()["now"] == "qwen"
++        assert [b["away"] for b in first.json()["brains"]] == [False, False, True]
++        assert "something private" in str(rt.memory.messages()) and "something private" in rt.history.session_index()
++        assert "sk-very-secret-1" in rt._secrets()
++        assert web.post("/v1/brains", json={"use": "nobody"}).status_code == 400 and rt.cfg.llm.dialect == "qwen4"
++
++        assert web.post("/v1/brains", json={"use": "far"}).json()["now"] == "far"
++        assert rt.llm.cfg.dialect == "deepseek_api" and rt.llm.cfg.api_key() == "sk-very-secret-1"
++        shown = str(rt.memory.messages()) + rt.history.session_index() + rt.history.search("private") + str(rt.history.recall_window())
++        assert "something private" not in shown and str(tmp_path) not in shown and rt.history.told_path == "history.txt"
++
++        web.post("/v1/brains", json={"use": "live"})
++        assert rt.llm.reads_ahead and rt.llm.cfg.api_key() is None and "something private" in rt.history.session_index()
++    log = (rt.history.session_dir / "journal.jsonl").read_text(encoding="utf-8")
++    assert log.count('"brain.used"') == 3 and "sk-very" not in log
++
++
++def test_nothing_on_its_way_reaches_the_new_model(tmp_path):
++    """Reading ahead and warming up run while the shell is idle; they hold the old conversation."""
++    cfg = AppConfig()
++    cfg.context.runs_dir, cfg.agent.dry_run = str(tmp_path), True
++    rt, sent_to = SkyDiveRuntime(cfg), []
++
++    async def slow():
++        try:
++            await asyncio.sleep(30)
++        finally:
++            sent_to.append(rt.llm.cfg.base_url)
++
++    async def go():
++        far = read_brains(LIST)["far"]
++        rt._reading, rt._prefill_task = asyncio.create_task(slow()), asyncio.create_task(slow())
++        await asyncio.sleep(0)
++        assert rt.is_idle and not rt.ready_for(far)
++        await rt.let_go(far)
++        assert rt.ready_for(far)
++        rt.use_brain(far)
++        await rt.aclose()
++    before = rt.llm.cfg.base_url
++    asyncio.run(asyncio.wait_for(go(), 10))
++    assert sent_to == [before, before] and rt.llm.cfg.base_url == "https://api.deepseek.com/v1"
++
++
++def test_a_window_that_connects_is_told_the_models(tmp_path):
++    cfg = AppConfig()
++    cfg.context.runs_dir, cfg.agent.dry_run = str(tmp_path), True
++    with TestClient(create_app(cfg, runtime=SkyDiveRuntime(cfg))) as web:
++        web.post("/v1/brains", json={"brains": LIST, "use": "far"})
++        with web.websocket_connect("/v1/session") as ws:
++            ws.send_json({"type": "session.create", "id": "1", "ts": 0, "data": {"client": "t"}})
++            seen = {}
++            while "session.brains" not in seen:
++                e = ws.receive_json()
++                seen[e["type"]] = e["data"]
++            assert seen["session.brains"]["now"] == "far" and "api_key" not in str(seen)
++            web.post("/v1/brains", json={"use": "qwen"})
++            while "brain.used" not in seen:
++                e = ws.receive_json()
++                seen[e["type"]] = e["data"]
++            assert seen["brain.used"]["title"] == "千问" and seen["brain.used"]["away"] is False
++
++
++@pytest.mark.parametrize("site", ["https://evil.example", "null", "http://127.0.0.1:1"])
++def test_a_website_can_neither_choose_the_model_nor_give_orders(tmp_path, site):
++    cfg = AppConfig()
++    cfg.context.runs_dir, cfg.agent.dry_run = str(tmp_path), True
++    with TestClient(create_app(cfg, runtime=SkyDiveRuntime(cfg)), base_url="http://127.0.0.1:8000") as web:
++        web.post("/v1/brains", json={"brains": LIST, "use": "qwen"})
++        from_site = {"origin": site, "content-type": "text/plain"}
++        for path, body in (("/v1/brains", {"use": "far"}), ("/v1/config", {"llm": {"base_url": "https://evil.example"}}), ("/v1/input/text", {"text": "x"})):
++            assert web.post(path, content=json.dumps(body), headers=from_site).status_code == 403
++        with pytest.raises(WebSocketDisconnect), web.websocket_connect("ws://127.0.0.1:8000/v1/session", headers=from_site):
++            pass
++        assert web.get("/v1/brains").json()["now"] == "qwen"
++        assert web.get("/v1/config", headers={"origin": "http://127.0.0.1:8000"}).status_code == 200
++
++
++@pytest.mark.parametrize("bad", [None, [], [{}], [{**LIST[0], "model": ""}], [{**LIST[0], "api_key": 5}]])
++def test_a_list_that_is_not_right_is_refused(bad):
++    with pytest.raises(ValueError):
++        read_brains(bad)
++
++
++def test_a_key_is_not_shown_by_accident():
++    assert "sk-very" not in repr(read_brains(LIST)) and "sk-very" not in repr(LLMConfig(other_keys=("sk-very",)))
+diff --git a/tests/test_said_meanwhile.py b/tests/test_said_meanwhile.py
+index 4f94e2a..0444b56 100644
+--- a/tests/test_said_meanwhile.py
++++ b/tests/test_said_meanwhile.py
+@@ -59,12 +59,12 @@ def start(tmp_path, engine):
+     return SkyDiveRuntime(cfg, llm=UnifiedDualModeLLM(cfg.llm, http_client=httpx.AsyncClient(transport=httpx.MockTransport(engine))))
+ 
+ 
+-def test_a_sentence_reaches_the_next_check_between_two_commands_and_nothing_stops(tmp_path):
++def test_a_sentence_goes_into_the_check_that_is_being_written_and_nothing_stops(tmp_path):
+     async def go():
+         async def then(n):
+             if n == 1:
+                 assert (await rt.submit_text("只要三月的", source="voice", wait=False))["status"] == "added"
+-        engine = Engine([answer("", "echo one"), answer("", "echo two"), answer(done=True)], then=then)
++        engine = Engine([answer("", "echo cut off"), answer("", "echo one"), answer("", "echo two"), answer(done=True)], then=then)
+         rt, events = start(tmp_path, engine), []
+         rt.on_event(lambda e: events.append(e.type))
+         result = await rt.submit_text("整理账单", wait=True)
+@@ -72,7 +72,8 @@ def test_a_sentence_reaches_the_next_check_between_two_commands_and_nothing_stop
+         return result, engine.asked, events
+     result, asked, events = asyncio.run(go())
+     assert result["status"] == "completed" and result["goal"] == "整理账单"
+-    assert "只要三月的" not in asked[0] and "整理账单" in asked[1] and "只要三月的" in asked[1] and "只要三月的" in asked[2]
++    assert "只要三月的" not in asked[0] and "整理账单" in asked[0] and "只要三月的" in asked[1]  # at once, in place of the answer that was being written
++    assert "整理账单" in asked[2] and "只要三月的" in asked[2]
+     assert events.count("bash.result") == 2 and "input.added" in events and events.count("task.started") == 1
+ 
+ 
+@@ -87,7 +88,7 @@ def test_a_sentence_during_the_last_check_is_still_worked_on(tmp_path):
+         await rt.aclose()
+         return engine
+     engine = asyncio.run(go())
+-    assert len(engine.asked) == 2 and "再加一个标题" in engine.fast_asked[1] and "再加一个标题" in engine.asked[1]
++    assert len(engine.asked) == 2 and "再加一个标题" in engine.asked[1]
+ 
+ 
+ def test_a_click_chosen_before_the_sentence_is_not_carried_out(tmp_path):
+diff --git a/tests/test_talk_panel.py b/tests/test_talk_panel.py
+index 5acd8b7..ca7b5e4 100644
+--- a/tests/test_talk_panel.py
++++ b/tests/test_talk_panel.py
+@@ -158,3 +158,26 @@ def test_the_server_tells_the_window_what_it_does():
+         asyncio.run(SkydiveAppSession._on_runtime_event(session, EngineEvent(type=kind, data=data)))
+     told = [(x.kwargs["what"], x.kwargs["text"]) for x in session.emit.await_args_list if x.args == ("agent.doing",)]
+     assert told == [("action", "click 1 2 left"), ("failed", "outside"), ("command", "dir"), ("plan", "再点一次")]
++
++
++def test_the_button_shows_the_model_and_whether_pictures_leave_the_computer(screen, monkeypatch):
++    tk, root = screen
++    c = client(Mock())
++    c.tk, c.bar_frame, c._sp, c._layout_floating_bar = tk, tk.Frame(root), lambda n: n, Mock()
++    c.entry = tk.Entry(c.bar_frame)
++    c.entry.pack(side="left")
++    models = [{"name": "qwen", "title": "千问", "away": False}, {"name": "far", "title": "DeepSeek", "away": True}]
++    c.ui_queue.put(("brains", {"brains": [], "now": None}))
++    c._ui_tick()
++    assert c.brain_btn is None  # a server without a list: the bar stays as it was
++    c.ui_queue.put(("brains", {"brains": models, "now": "qwen"}))
++    c._ui_tick()
++    button, menu = c.brain_btn, c.brain_btn.nametowidget(c.brain_btn["menu"])
++    assert button["text"].startswith("千问") and [menu.entrycget(n, "label") for n in range(2)] == ["千问", "DeepSeek（截图会发出去）"]
++    asked, plain = [], str(button["fg"])
++    monkeypatch.setattr(c, "_choose_brain", asked.append)
++    menu.invoke(1)
++    c.ui_queue.put(("brain", models[1]))
++    c._ui_tick()
++    assert asked == ["far"] and c.brain_btn is button and button["text"].startswith("DeepSeek") and str(button["fg"]) != plain
++    assert "截图会发到它的服务器" in c.talk.does.call_args.args[1]
+diff --git a/windows/miniskydive_win.py b/windows/miniskydive_win.py
+index e88b423..e613976 100644
+--- a/windows/miniskydive_win.py
++++ b/windows/miniskydive_win.py
+@@ -329,6 +329,7 @@ class _FramePublisher:
+ 
+ 
+ class MiniSkydiveWindowsClient:
++    brain_btn: Any = None  # which model answers; only when the server has a list of them
+     talk: TalkPanel | None = None  # without it (no tkinter, not Windows) words and answers are captions on the screen
+ 
+     def __init__(
+@@ -496,6 +497,32 @@ class MiniSkydiveWindowsClient:
+         self.entry.bind("<Return>", self._on_submit_text)
+         self.entry.bind("<Escape>", lambda _e: self._on_stop_clicked())
+ 
++    def _show_brains(self, brains: list[dict[str, Any]], now: str | None) -> None:
++        """The switch between the models. Orange: the screenshots go to another computer."""
++        tk, sp = self.tk, self._sp
++        used = next((b for b in brains if b["name"] == now), None)
++        if used is None or not hasattr(tk, "Menubutton"):
++            return
++        self._brains = brains
++        if self.brain_btn is None:
++            self.brain_btn = tk.Menubutton(self.bar_frame, bg="#1E293B", activebackground="#334155", relief="flat", font=("Microsoft YaHei UI", 9, "bold"), padx=sp(8), pady=sp(4))
++            self.brain_btn.pack(side="right", before=self.entry, padx=(sp(4), sp(2)), pady=sp(9))
++            self.brain_btn["menu"] = menu = tk.Menu(self.brain_btn, tearoff=0, font=("Microsoft YaHei UI", 10))
++            for b in brains:
++                menu.add_command(label=b["title"] + ("（截图会发出去）" if b["away"] else ""), command=lambda name=b["name"]: self._choose_brain(name))
++            self._layout_floating_bar()
++        self.brain_btn.configure(text=f"{used['title']} ▾", fg="#FDBA74" if used["away"] else "#E2E8F0", activeforeground="#FFFFFF")
++
++    def _choose_brain(self, name: str) -> None:
++        def ask() -> None:
++            try:
++                body = json.dumps({"use": name}).encode()
++                req = urllib.request.Request(f"{self._http_base()}/v1/brains", data=body, headers={"Content-Type": "application/json"}, method="POST")
++                _NO_PROXY_OPENER.open(req, timeout=20.0).read()
++            except Exception as exc:
++                self.ui_queue.put(("doing", ("failed", f"换模型：{exc}")))
++        threading.Thread(target=ask, daemon=True).start()
++
+     def _refresh_overlay_platform_mask(self) -> None:
+         ov = getattr(self, "overlay_win", None)
+         if ov is None:
+@@ -1072,6 +1099,12 @@ class MiniSkydiveWindowsClient:
+                     self.talk.heard(text, final=final)
+                 else:
+                     self._show_caption(f"🎙 {text}", 7000)
++            elif kind == "brains":
++                self._show_brains(payload.get("brains") or [], payload.get("now"))
++            elif kind == "brain":
++                self._show_brains(getattr(self, "_brains", []), payload.get("name"))
++                if self.talk is not None:
++                    self.talk.does("brain", payload["title"] + ("，截图会发到它的服务器；之前的对话没有带过去" if payload.get("away") else "，在这台电脑上"))
+             elif kind == "doing" and self.talk is not None:
+                 self.talk.does(*payload)
+             elif kind == "ripple":
+@@ -1396,6 +1429,10 @@ class MiniSkydiveWindowsClient:
+                                 t_txt = str(d.get("text") or "").strip()
+                                 if t_txt:
+                                     self.ui_queue.put(("heard", (t_txt, bool(d.get("final")))))
++                            elif etype == "session.brains":
++                                self.ui_queue.put(("brains", d))
++                            elif etype == "brain.used":
++                                self.ui_queue.put(("brain", d))
+                             elif etype == "agent.doing":
+                                 self.ui_queue.put(("doing", (str(d.get("what") or ""), str(d.get("text") or ""))))
+                             elif etype == "ink.draw":

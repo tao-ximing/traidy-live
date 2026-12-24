@@ -8,7 +8,7 @@ import httpx
 import pytest
 
 from skydive_agent.agent.runtime import SkyDiveRuntime
-from skydive_agent.agent.said import means_go_on, means_stop, stops_at_once
+from skydive_agent.agent.said import Said, answer_in, means_go_on, means_stop, not_stopped, stops_at_once, taken_up_again
 from skydive_agent.config import AppConfig
 from skydive_agent.llm.client import UnifiedDualModeLLM
 from tests_command import answer
@@ -59,12 +59,12 @@ def start(tmp_path, engine):
     return SkyDiveRuntime(cfg, llm=UnifiedDualModeLLM(cfg.llm, http_client=httpx.AsyncClient(transport=httpx.MockTransport(engine))))
 
 
-def test_a_sentence_reaches_the_next_check_between_two_commands_and_nothing_stops(tmp_path):
+def test_a_sentence_goes_into_the_check_that_is_being_written_and_nothing_stops(tmp_path):
     async def go():
         async def then(n):
             if n == 1:
                 assert (await rt.submit_text("只要三月的", source="voice", wait=False))["status"] == "added"
-        engine = Engine([answer("", "echo one"), answer("", "echo two"), answer(done=True)], then=then)
+        engine = Engine([answer("", "echo cut off"), answer("", "echo one"), answer("", "echo two"), answer(done=True)], then=then)
         rt, events = start(tmp_path, engine), []
         rt.on_event(lambda e: events.append(e.type))
         result = await rt.submit_text("整理账单", wait=True)
@@ -72,7 +72,8 @@ def test_a_sentence_reaches_the_next_check_between_two_commands_and_nothing_stop
         return result, engine.asked, events
     result, asked, events = asyncio.run(go())
     assert result["status"] == "completed" and result["goal"] == "整理账单"
-    assert "只要三月的" not in asked[0] and "整理账单" in asked[1] and "只要三月的" in asked[1] and "只要三月的" in asked[2]
+    assert "只要三月的" not in asked[0] and "整理账单" in asked[0] and "只要三月的" in asked[1]  # at once, in place of the answer that was being written
+    assert "整理账单" in asked[2] and "只要三月的" in asked[2]
     assert events.count("bash.result") == 2 and "input.added" in events and events.count("task.started") == 1
 
 
@@ -87,7 +88,7 @@ def test_a_sentence_during_the_last_check_is_still_worked_on(tmp_path):
         await rt.aclose()
         return engine
     engine = asyncio.run(go())
-    assert len(engine.asked) == 2 and "再加一个标题" in engine.fast_asked[1] and "再加一个标题" in engine.asked[1]
+    assert len(engine.asked) == 2 and "再加一个标题" in engine.asked[1]
 
 
 def test_a_click_chosen_before_the_sentence_is_not_carried_out(tmp_path):
@@ -262,3 +263,28 @@ def test_who_waits_for_a_task_that_is_stopped_gets_an_answer(tmp_path):
         await rt.aclose()
         return await asyncio.gather(waiting, added)
     assert [r["status"] for r in asyncio.run(go())] == ["stopped", "stopped"]
+
+
+@pytest.mark.parametrize("goal, language", [
+    ("Can you hear me?", "English"),
+    ("打开 Chrome，帮我找一下 DDR5", "Chinese"),
+    ("Send it to 张三 please", "English"),
+    ("打开设置", "Chinese"),
+    (taken_up_again("Open the settings"), "English"),
+    (not_stopped("打开设置", "wait, open the mail first"), "English"),
+])
+def test_the_language_to_answer_in_is_that_of_the_last_words(goal, language):
+    assert f"every `say` is in {language}," in answer_in(goal)
+
+
+@pytest.mark.parametrize("goal", ["", "123", "Où est le fichier ?"])
+def test_an_unknown_language_is_not_guessed(goal):
+    assert "in the language of the user's last words" in answer_in(goal)
+
+
+def test_the_language_follows_what_was_said_during_the_task_and_is_not_kept_in_the_goal():
+    said = Said()
+    assert "in English," in said.asked("Open the settings")
+    said.add("顺便告诉我几点了")
+    assert said.asked("Open the settings").endswith("The user is speaking Chinese now: every `say` is in Chinese, whatever language earlier messages are in.")
+    assert "every `say`" not in said.with_goal("Open the settings")

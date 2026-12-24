@@ -40,6 +40,7 @@ from skydive_agent.actions.windows_executor import (
     relaunch_windows_as_admin,
 )
 from skydive_agent.api.skydive_session import resample_pcm16
+from skydive_agent.talk_panel import TalkPanel
 from skydive_agent.types import ScreenFrame
 
 MEDIA_HEADER = struct.Struct(">BdI")
@@ -328,6 +329,9 @@ class _FramePublisher:
 
 
 class MiniSkydiveWindowsClient:
+    brain_btn: Any = None  # which model answers; only when the server has a list of them
+    talk: TalkPanel | None = None  # without it (no tkinter, not Windows) words and answers are captions on the screen
+
     def __init__(
         self,
         ws_url: str,
@@ -372,6 +376,7 @@ class MiniSkydiveWindowsClient:
 
         self._drag_origin = (0, 0)
         self._build_floating_bar()
+        self._build_talk_panel()
         self._layout_floating_bar()
         self._build_overlay_window()
 
@@ -397,6 +402,15 @@ class MiniSkydiveWindowsClient:
         bx = max(16, (self.screen_w - bar_w) // 2)
         by = max(32, self.screen_h - bar_h - self._sp(64))
         self.root.geometry(f"{bar_w}x{bar_h}+{bx}+{by}")
+        if self.talk is not None:
+            self.talk.place(bx, by, bar_w)
+
+    def _build_talk_panel(self) -> None:
+        if sys.platform != "win32" or not hasattr(self.tk, "Text"):
+            return
+        self.talk = TalkPanel(self.tk, self.root, self.dpi_scale, (self.screen_w, self.screen_h))
+        for widget in (self.bar_frame, self.dot_lbl, self.state_lbl, self.entry):
+            widget.bind("<MouseWheel>", lambda event: self.talk.scroll(-1 if event.delta > 0 else 1))
 
     def _build_floating_bar(self) -> None:
         tk = self.tk
@@ -483,6 +497,32 @@ class MiniSkydiveWindowsClient:
         self.entry.bind("<Return>", self._on_submit_text)
         self.entry.bind("<Escape>", lambda _e: self._on_stop_clicked())
 
+    def _show_brains(self, brains: list[dict[str, Any]], now: str | None) -> None:
+        """The switch between the models. Orange: the screenshots go to another computer."""
+        tk, sp = self.tk, self._sp
+        used = next((b for b in brains if b["name"] == now), None)
+        if used is None or not hasattr(tk, "Menubutton"):
+            return
+        self._brains = brains
+        if self.brain_btn is None:
+            self.brain_btn = tk.Menubutton(self.bar_frame, bg="#1E293B", activebackground="#334155", relief="flat", font=("Microsoft YaHei UI", 9, "bold"), padx=sp(8), pady=sp(4))
+            self.brain_btn.pack(side="right", before=self.entry, padx=(sp(4), sp(2)), pady=sp(9))
+            self.brain_btn["menu"] = menu = tk.Menu(self.brain_btn, tearoff=0, font=("Microsoft YaHei UI", 10))
+            for b in brains:
+                menu.add_command(label=b["title"] + ("（截图会发出去）" if b["away"] else ""), command=lambda name=b["name"]: self._choose_brain(name))
+            self._layout_floating_bar()
+        self.brain_btn.configure(text=f"{used['title']} ▾", fg="#FDBA74" if used["away"] else "#E2E8F0", activeforeground="#FFFFFF")
+
+    def _choose_brain(self, name: str) -> None:
+        def ask() -> None:
+            try:
+                body = json.dumps({"use": name}).encode()
+                req = urllib.request.Request(f"{self._http_base()}/v1/brains", data=body, headers={"Content-Type": "application/json"}, method="POST")
+                _NO_PROXY_OPENER.open(req, timeout=20.0).read()
+            except Exception as exc:
+                self.ui_queue.put(("doing", ("failed", f"换模型：{exc}")))
+        threading.Thread(target=ask, daemon=True).start()
+
     def _refresh_overlay_platform_mask(self) -> None:
         ov = getattr(self, "overlay_win", None)
         if ov is None:
@@ -524,6 +564,8 @@ class MiniSkydiveWindowsClient:
         nx = event.x_root - self._drag_origin[0]
         ny = event.y_root - self._drag_origin[1]
         self.root.geometry(f"+{nx}+{ny}")
+        if self.talk is not None:
+            self.talk.place(nx, ny, self.root.winfo_width())
 
     def _post_net(self, kind: str, payload: Any) -> bool:
         loop, out_queue = self.net_loop, self.out_queue
@@ -561,6 +603,8 @@ class MiniSkydiveWindowsClient:
     def _apply_status_badge(self, lbl: str, label: str | None = None) -> None:
         self.status_label = lbl
         self.state_lbl.configure(text=lbl.upper()[:12])
+        if self.talk is not None:
+            self.talk.state(lbl)
         low = (label or lbl).lower()
         is_work = low in ("working", "action", "thinking", "planning", "search", "tool")
         if is_work:
@@ -936,7 +980,7 @@ class MiniSkydiveWindowsClient:
         if not text.strip():
             return
         cx = self.screen_w // 2
-        cy = self.screen_h - 148
+        cy = self.screen_h - 148 - (self.talk.height if self.talk is not None else 0)
         tid = self.canvas.create_text(
             cx,
             cy,
@@ -1045,7 +1089,24 @@ class MiniSkydiveWindowsClient:
             elif kind == "ink":
                 self._apply_ink(payload)
             elif kind == "say":
-                self._show_caption(str(payload), 7000)
+                if self.talk is not None:
+                    self.talk.says(str(payload))
+                else:
+                    self._show_caption(str(payload), 7000)
+            elif kind == "heard":
+                text, final = payload
+                if self.talk is not None:
+                    self.talk.heard(text, final=final)
+                else:
+                    self._show_caption(f"🎙 {text}", 7000)
+            elif kind == "brains":
+                self._show_brains(payload.get("brains") or [], payload.get("now"))
+            elif kind == "brain":
+                self._show_brains(getattr(self, "_brains", []), payload.get("name"))
+                if self.talk is not None:
+                    self.talk.does("brain", payload["title"] + ("，截图会发到它的服务器；之前的对话没有带过去" if payload.get("away") else "，在这台电脑上"))
+            elif kind == "doing" and self.talk is not None:
+                self.talk.does(*payload)
             elif kind == "ripple":
                 self._show_ripple(int(payload[0]), int(payload[1]))
             elif kind == "cursor":
@@ -1367,7 +1428,13 @@ class MiniSkydiveWindowsClient:
                             elif etype == "live.transcript":
                                 t_txt = str(d.get("text") or "").strip()
                                 if t_txt:
-                                    self.ui_queue.put(("say", f"🎙 {t_txt}"))
+                                    self.ui_queue.put(("heard", (t_txt, bool(d.get("final")))))
+                            elif etype == "session.brains":
+                                self.ui_queue.put(("brains", d))
+                            elif etype == "brain.used":
+                                self.ui_queue.put(("brain", d))
+                            elif etype == "agent.doing":
+                                self.ui_queue.put(("doing", (str(d.get("what") or ""), str(d.get("text") or ""))))
                             elif etype == "ink.draw":
                                 self.ui_queue.put(("ink", d))
                             elif etype == "say":

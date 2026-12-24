@@ -66,6 +66,7 @@ class ReflectionReport:
     usage: dict[str, Any]
     messages_sent: int
     evicted_before_call: bool
+    taken: int = 0  # sentences the user said while it was thought out; the decision knows them
 
 
 class PostActionReflector:
@@ -297,4 +298,5 @@ class PostActionReflector:
             usage=res.usage,
             messages_sent=len(messages),
             evicted_before_call=evicted,
+            taken=getattr(res, "taken", 0),
         )

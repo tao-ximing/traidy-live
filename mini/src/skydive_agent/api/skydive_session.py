@@ -556,6 +556,7 @@ class SkydiveAppSession:
         self.ws = ws
         self.base_runtime = base_runtime
         self.session_id = "s_" + uuid.uuid4().hex[:16]
+        self.brains: dict[str, Any] = {}  # the models it can be switched between, and the one that answers
         self._t0 = time.monotonic()
         self._send_lock = asyncio.Lock()
 
@@ -926,6 +927,10 @@ class SkydiveAppSession:
                         self._consecutive_watch_noops = 0
                 if verb != "noop":
                     await self.set_label("Working", detail="Action")
+                    await self.emit("agent.doing", what="action", text=str(ev.data.get("raw") or ""))
+            elif ev.type == "action.result":
+                if not ev.data.get("ok", True) and ev.data.get("error"):
+                    await self.emit("agent.doing", what="failed", text=str(ev.data["error"]))
             elif ev.type == "reflection.started":
                 await self.set_label("Working", detail="Planning")
             elif ev.type == "history.recalling":
@@ -940,6 +945,7 @@ class SkydiveAppSession:
                 await self.set_label("Working", detail="Planning")
             elif ev.type == "bash.started":
                 await self.set_label("Working", detail="Tool")
+                await self.emit("agent.doing", what="command", text=str(ev.data.get("command") or ""))
             elif ev.type == "bash.result":
                 cmd_head = str(ev.data.get("command") or "").strip().splitlines()[0][:60]
                 print(
@@ -960,6 +966,8 @@ class SkydiveAppSession:
                 )
                 if plan:
                     self.append_task_note(plan)
+                    if not plan.lower().startswith("say"):  # what it says comes as an answer
+                        await self.emit("agent.doing", what="plan", text=plan)
                 self._step_fast_said = False
                 if dec.get("should_continue") and not dec.get("task_completed"):
                     await self.set_label("Working", detail="Action")
@@ -1277,6 +1285,7 @@ class SkydiveAppSession:
                         # Instantly soft-pause pending GUI clicks (both user tasks and proactive screen watch!)
                         if self.runtime._state in ("running", "watching"):
                             self.runtime.set_soft_pause(True)
+                        self.runtime.read_ahead()
                         await self.emit("live.activity", who="user", active=True)
                         await self.set_label("Listening")
                     elif ev.kind == "speech_partial":
@@ -1335,6 +1344,8 @@ class SkydiveAppSession:
                 decider=f"low-think-json({self.runtime.cfg.llm.reflect_reasoning_effort})",
             )
             await self.emit("computer.label.updated", label=self.status_label)
+            if self.brains:
+                await self.emit("session.brains", **self.brains)
             return
 
         if etype == "media.frame.meta":

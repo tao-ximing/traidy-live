@@ -28,6 +28,27 @@ _AGAIN = "(The user had stopped this and now says to go on. Look at what is alre
 _NOT_STOPPED = "(The work was held for a moment while the user said this. Look at what is already done and do only the rest.)"
 
 
+def answer_in(goal: str) -> str:
+    """Names the language of the user's last words, next to them. Told only once in the system prompt, or not at all, the model
+    goes on in the language of what it remembers of earlier sessions."""
+    lines = [line for line in goal.splitlines() if line.strip() and not line.startswith("(") and line != _SINCE]
+    last = lines[-1] if lines else ""
+    signs, words = len(re.findall(r"[\u4e00-\u9fff]", last)), re.findall(r"[^\W\d_]+", re.sub(r"[\u4e00-\u9fff]", " ", last))
+    if signs and signs >= len(words):
+        language = "Chinese"
+    elif words and "".join(words).isascii():
+        language = "English"
+    else:
+        return "Every `say` is in the language of the user's last words, whatever language earlier messages are in."
+    return f"The user is speaking {language} now: every `say` is in {language}, whatever language earlier messages are in."
+
+
+def just_said(text: str) -> str:
+    """A sentence for the answer that is being written while it is spoken."""
+    return (f"The user has just said, while you were answering:\n- {text.strip()}\nIt belongs to the task; where it conflicts with something "
+            f"earlier, the later words count. Now give the whole answer again, in the form asked for above.\n{answer_in(text)}")
+
+
 def means_stop(text: str) -> bool:
     plain = _MARKS.sub("", text)
     return bool(_STOP.fullmatch(plain) or _HEARD_FOR_STOP.fullmatch(plain))
@@ -69,7 +90,16 @@ class Said:
     def add(self, text: str) -> None:
         self._words = (*self._words, text.strip())
 
+    def heard(self, count: int) -> None:
+        """`count` more sentences went into an answer while it was being written."""
+        self._given = min(len(self._words), self._given + count)
+
     def with_goal(self, goal: str) -> str:
         """The goal as the next question to the model has to state it."""
         self._given = len(self._words)
         return "\n".join([goal, _SINCE, *(f"- {w}" for w in self._words)]) if self._words else goal
+
+    def asked(self, goal: str) -> str:
+        """The same with the language to answer in, for a question to the model; what is kept as the goal stays without it."""
+        whole = self.with_goal(goal)
+        return f"{whole}\n{answer_in(whole)}"

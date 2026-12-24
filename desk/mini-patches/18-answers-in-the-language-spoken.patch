@@ -1,0 +1,162 @@
+diff --git a/src/skydive_agent/agent/runtime.py b/src/skydive_agent/agent/runtime.py
+index b7fc767..06f76c6 100644
+--- a/src/skydive_agent/agent/runtime.py
++++ b/src/skydive_agent/agent/runtime.py
+@@ -55,7 +55,7 @@ from ..llm.client import DualModeLLM, UnifiedDualModeLLM
+ from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
+ from .prompts import build_system_prompt
+ from .reflector import PostActionReflector
+-from .said import MORE, Said, means_go_on, means_stop, not_stopped, taken_up_again
++from .said import MORE, Said, answer_in, means_go_on, means_stop, not_stopped, taken_up_again
+ 
+ EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
+ _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
+@@ -1211,7 +1211,7 @@ class SkyDiveRuntime:
+                     return f"Coordinates: normalized 0..1000.\n{self._elsewhere()}"
+ 
+                 if step == 1 and instant_clear:
+-                    fast_user_text = f"[MODE: FAST_ACTION]\nUser request ({source}): {goal}"
++                    fast_user_text = f"[MODE: FAST_ACTION]\nUser request ({source}): {goal}\n{answer_in(goal)}"
+                 elif step == 1 and early_partial:
+                     attach_frame = initial_frame
+                     pin_turn = False
+@@ -1258,7 +1258,7 @@ class SkyDiveRuntime:
+                     fast_user_text = (
+                         f"[MODE: FAST_ACTION]\n"
+                         f"Timestamp: {format_ts()}\n"
+-                        f"User request ({source}): {goal}\n"
++                        f"User request ({source}): {goal}\n{answer_in(goal)}\n"
+                         f"{frame_info}\n"
+                         f"{_res_note(attach_frame)}"
+                         f"Step: {step}/{self.cfg.agent.max_steps_per_task}\n"
+@@ -1269,7 +1269,7 @@ class SkyDiveRuntime:
+                     fast_user_text = (
+                         f"[MODE: FAST_ACTION]\n"
+                         f"Timestamp: {format_ts()}\n"
+-                        f"New user request ({source}): {goal}\n"
++                        f"New user request ({source}): {goal}\n{answer_in(goal)}\n"
+                         f"{_res_note(attach_frame)}"
+                         f"Step: {step}/{self.cfg.agent.max_steps_per_task}\n"
+                         + _FAST_OUTPUT
+@@ -1310,7 +1310,7 @@ class SkyDiveRuntime:
+                     fast_user_text = (
+                         f"[MODE: FAST_ACTION]\n"
+                         f"Timestamp: {format_ts()}\n"
+-                        f"Goal: {self._said.with_goal(goal)}\n"
++                        f"Goal: {self._said.asked(goal)}\n"
+                         f"{_res_note(res_frame)}"
+                         f"Step: {step}/{self.cfg.agent.max_steps_per_task} (fast {burst_steps}/{self.cfg.agent.fast_burst_max_steps})\n"
+                         f"Previous action: {pending_fast_summary}\n"
+@@ -1357,7 +1357,7 @@ class SkyDiveRuntime:
+                     fast_user_text = (
+                         f"[MODE: FAST_ACTION]\n"
+                         f"Timestamp: {format_ts()}\n"
+-                        f"Goal: {self._said.with_goal(goal)}\n"
++                        f"Goal: {self._said.asked(goal)}\n"
+                         f"{_res_note(res_frame)}"
+                         f"Step: {step}/{self.cfg.agent.max_steps_per_task}\n"
+                         f"{think_update_note}"
+@@ -1816,7 +1816,7 @@ class SkyDiveRuntime:
+                     await self._emit("reflection.started", step=step)
+                     self._about_to_ask(step, post_frame)
+                     report = await self.reflector.evaluate(
+-                        goal=self._said.with_goal(goal),
++                        goal=self._said.asked(goal),
+                         step=step,
+                         action_results=burst_action_results,
+                         memory=self.memory,
+@@ -1881,7 +1881,7 @@ class SkyDiveRuntime:
+                                 attached_frames=len(recalled.frames),
+                             )
+                             report = await self.reflector.evaluate_with_recall(
+-                                goal=self._said.with_goal(goal),
++                                goal=self._said.asked(goal),
+                                 step=step,
+                                 memory=self.memory,
+                                 recalled=recalled,
+@@ -1911,7 +1911,7 @@ class SkyDiveRuntime:
+                                 elapsed_ms=round(bash_res.elapsed_ms, 1),
+                             )
+                             report = await self.reflector.evaluate_with_bash(
+-                                goal=self._said.with_goal(goal),
++                                goal=self._said.asked(goal),
+                                 step=step,
+                                 memory=self.memory,
+                                 bash_result=bash_res,
+diff --git a/src/skydive_agent/agent/said.py b/src/skydive_agent/agent/said.py
+index 6c7f928..0e6c35c 100644
+--- a/src/skydive_agent/agent/said.py
++++ b/src/skydive_agent/agent/said.py
+@@ -28,6 +28,21 @@ _AGAIN = "(The user had stopped this and now says to go on. Look at what is alre
+ _NOT_STOPPED = "(The work was held for a moment while the user said this. Look at what is already done and do only the rest.)"
+ 
+ 
++def answer_in(goal: str) -> str:
++    """Names the language of the user's last words, next to them. Told only once in the system prompt, or not at all, the model
++    goes on in the language of what it remembers of earlier sessions."""
++    lines = [line for line in goal.splitlines() if line.strip() and not line.startswith("(") and line != _SINCE]
++    last = lines[-1] if lines else ""
++    signs, words = len(re.findall(r"[\u4e00-\u9fff]", last)), re.findall(r"[^\W\d_]+", re.sub(r"[\u4e00-\u9fff]", " ", last))
++    if signs and signs >= len(words):
++        language = "Chinese"
++    elif words and "".join(words).isascii():
++        language = "English"
++    else:
++        return "Every `say` is in the language of the user's last words, whatever language earlier messages are in."
++    return f"The user is speaking {language} now: every `say` is in {language}, whatever language earlier messages are in."
++
++
+ def means_stop(text: str) -> bool:
+     plain = _MARKS.sub("", text)
+     return bool(_STOP.fullmatch(plain) or _HEARD_FOR_STOP.fullmatch(plain))
+@@ -73,3 +88,8 @@ class Said:
+         """The goal as the next question to the model has to state it."""
+         self._given = len(self._words)
+         return "\n".join([goal, _SINCE, *(f"- {w}" for w in self._words)]) if self._words else goal
++
++    def asked(self, goal: str) -> str:
++        """The same with the language to answer in, for a question to the model; what is kept as the goal stays without it."""
++        whole = self.with_goal(goal)
++        return f"{whole}\n{answer_in(whole)}"
+diff --git a/tests/test_said_meanwhile.py b/tests/test_said_meanwhile.py
+index 3bf9787..4f94e2a 100644
+--- a/tests/test_said_meanwhile.py
++++ b/tests/test_said_meanwhile.py
+@@ -8,7 +8,7 @@ import httpx
+ import pytest
+ 
+ from skydive_agent.agent.runtime import SkyDiveRuntime
+-from skydive_agent.agent.said import means_go_on, means_stop, stops_at_once
++from skydive_agent.agent.said import Said, answer_in, means_go_on, means_stop, not_stopped, stops_at_once, taken_up_again
+ from skydive_agent.config import AppConfig
+ from skydive_agent.llm.client import UnifiedDualModeLLM
+ from tests_command import answer
+@@ -262,3 +262,28 @@ def test_who_waits_for_a_task_that_is_stopped_gets_an_answer(tmp_path):
+         await rt.aclose()
+         return await asyncio.gather(waiting, added)
+     assert [r["status"] for r in asyncio.run(go())] == ["stopped", "stopped"]
++
++
++@pytest.mark.parametrize("goal, language", [
++    ("Can you hear me?", "English"),
++    ("打开 Chrome，帮我找一下 DDR5", "Chinese"),
++    ("Send it to 张三 please", "English"),
++    ("打开设置", "Chinese"),
++    (taken_up_again("Open the settings"), "English"),
++    (not_stopped("打开设置", "wait, open the mail first"), "English"),
++])
++def test_the_language_to_answer_in_is_that_of_the_last_words(goal, language):
++    assert f"every `say` is in {language}," in answer_in(goal)
++
++
++@pytest.mark.parametrize("goal", ["", "123", "Où est le fichier ?"])
++def test_an_unknown_language_is_not_guessed(goal):
++    assert "in the language of the user's last words" in answer_in(goal)
++
++
++def test_the_language_follows_what_was_said_during_the_task_and_is_not_kept_in_the_goal():
++    said = Said()
++    assert "in English," in said.asked("Open the settings")
++    said.add("顺便告诉我几点了")
++    assert said.asked("Open the settings").endswith("The user is speaking Chinese now: every `say` is in Chinese, whatever language earlier messages are in.")
++    assert "every `say`" not in said.with_goal("Open the settings")

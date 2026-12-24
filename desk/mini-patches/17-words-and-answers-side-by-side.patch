@@ -1,0 +1,453 @@
+diff --git a/CHANGES.md b/CHANGES.md
+new file mode 100644
+index 0000000..fc171fd
+--- /dev/null
++++ b/CHANGES.md
+@@ -0,0 +1,11 @@
++# What differs from MiniSkydive
++
++This folder is a modified copy of [MiniSkydive](https://github.com/MiG-NJU/MiniSkydive) at commit `71742efba690059208d39fcbf070f58c3f7e0af2`, under the Apache License 2.0 (see `LICENSE`). It is not the original and not maintained by its authors.
++
++**Changed files:** `config.toml`, `src/skydive_agent/config.py`, `src/skydive_agent/types.py`, in `src/skydive_agent/actions`: `bash_tool.py`, `parser.py`, `windows_executor.py`, in `agent`: `prompts.py`, `reflector.py`, `runtime.py`, `api/skydive_session.py`, `llm/client.py`; `windows/miniskydive_win.py`; `tests/test_llm_and_asr.py`, `tests/test_memory_and_history.py`.
++
++**Added files:** `src/skydive_agent/actions/end_command.py`, `actions/windows_seen.py`, `agent/said.py`, `context/journal.py`, `context/originals.py`, `talk_panel.py`; `tests/test_command_field.py`, `test_commands_first.py`, `test_journal.py`, `test_local_model.py`, `test_originals.py`, `test_said_meanwhile.py`, `test_show_once.py`, `test_talk_panel.py`, `test_two_screens.py`, `tests_command.py`; this file.
++
++**Left out on GitHub:** `skydive-arena`, `assets`, `app` (macOS), `android`, `.github`, the technical report and the Chinese README. The pictures in `README.md` are therefore missing.
++
++What the changes do: `../desk-next/ARCHITECTURE.md`, section v0.34. One patch for each step: `../desk/mini-patches`.
+diff --git a/src/skydive_agent/api/skydive_session.py b/src/skydive_agent/api/skydive_session.py
+index d226f6c..e64de48 100644
+--- a/src/skydive_agent/api/skydive_session.py
++++ b/src/skydive_agent/api/skydive_session.py
+@@ -926,6 +926,10 @@ class SkydiveAppSession:
+                         self._consecutive_watch_noops = 0
+                 if verb != "noop":
+                     await self.set_label("Working", detail="Action")
++                    await self.emit("agent.doing", what="action", text=str(ev.data.get("raw") or ""))
++            elif ev.type == "action.result":
++                if not ev.data.get("ok", True) and ev.data.get("error"):
++                    await self.emit("agent.doing", what="failed", text=str(ev.data["error"]))
+             elif ev.type == "reflection.started":
+                 await self.set_label("Working", detail="Planning")
+             elif ev.type == "history.recalling":
+@@ -940,6 +944,7 @@ class SkydiveAppSession:
+                 await self.set_label("Working", detail="Planning")
+             elif ev.type == "bash.started":
+                 await self.set_label("Working", detail="Tool")
++                await self.emit("agent.doing", what="command", text=str(ev.data.get("command") or ""))
+             elif ev.type == "bash.result":
+                 cmd_head = str(ev.data.get("command") or "").strip().splitlines()[0][:60]
+                 print(
+@@ -960,6 +965,8 @@ class SkydiveAppSession:
+                 )
+                 if plan:
+                     self.append_task_note(plan)
++                    if not plan.lower().startswith("say"):  # what it says comes as an answer
++                        await self.emit("agent.doing", what="plan", text=plan)
+                 self._step_fast_said = False
+                 if dec.get("should_continue") and not dec.get("task_completed"):
+                     await self.set_label("Working", detail="Action")
+diff --git a/src/skydive_agent/talk_panel.py b/src/skydive_agent/talk_panel.py
+new file mode 100644
+index 0000000..c12f160
+--- /dev/null
++++ b/src/skydive_agent/talk_panel.py
+@@ -0,0 +1,129 @@
++"""Above the bar: on the left everything the user said, on the right what the agent answers, does and is busy with (Windows only).
++
++It only shows messages that arrive anyway and asks no model. The mouse goes through it and no screenshot contains it, so the model
++and every check of the window under a click see what is behind it. Because of that it is scrolled with the wheel over the bar.
++"""
++from __future__ import annotations
++
++import ctypes
++import sys
++import time
++from typing import Any
++
++BACK, EDGE, HEAD, PLAIN, DIM, LIVE = "#111622", "#2A3548", "#94A3B8", "#F8FAFC", "#7C8BA3", "#7DD3FC"
++FONT = "Microsoft YaHei UI"
++ALPHA = 0.93
++WIDTH, HEIGHT, GAP = 980, 210, 8  # before the scale of the screen
++LONGEST = 160  # letters of a command or a plan
++STATES = {
++    "listening": "在听", "hearing": "听到你在说", "action": "正在做", "working": "正在做", "planning": "看结果，想下一步", "tool": "正在运行命令",
++    "search": "在翻之前的记录", "paused": "麦克风关着", "idle": "空闲", "offline": "没连上", "reconnecting": "正在重连", "connecting": "正在连接",
++}
++VERBS = {
++    "click": "点", "double_click": "双击", "right_click": "右键点", "drag": "拖", "scroll": "滚动", "move": "移动鼠标", "type": "输入", "press": "按", "hotkey": "按",
++}
++TOLD_ELSEWHERE = {"say", "done", "noop", "wait", "escalate", "open_app", "open_url", "pen", "marker", "label", "caption", "clear"}
++
++
++def shorten(text: str) -> str:
++    line = " ".join(text.split())
++    return line if len(line) <= LONGEST else line[:LONGEST] + "…"
++
++
++def doing(what: str, text: str) -> str:
++    """One line for the right side; empty when it is shown anyway or says nothing to the user."""
++    line = shorten(text)
++    if not line:
++        return ""
++    if what == "action":
++        verb, _, rest = line.partition(" ")
++        return "" if verb in TOLD_ELSEWHERE else f"{VERBS.get(verb, verb)} {rest.removesuffix(' left')}".strip()
++    return {"command": "运行命令：", "plan": "打算：", "failed": "没做成："}.get(what, "") + line
++
++
++class TalkPanel:
++    def __init__(self, tk: Any, root: Any, scale: float, screen: tuple[int, int]) -> None:
++        self._scale, self._screen, self._follow = scale, screen, True
++        self.window = win = tk.Toplevel(root)
++        win.title("MiniSkydive")
++        win.overrideredirect(True)
++        win.attributes("-topmost", True)
++        win.attributes("-alpha", ALPHA)
++        win.configure(bg=EDGE)
++        self.width = min(self._px(WIDTH), screen[0] - self._px(32))
++        self.height = self._px(HEIGHT)
++        self.said, self._said_head = self._column(tk, 0, "你说的")
++        self.answers, self._state = self._column(tk, 1, "它")
++        win.grid_rowconfigure(0, weight=1)
++        win.update_idletasks()
++        _behind_the_mouse(win)
++
++    def _px(self, n: int) -> int:
++        return max(1, round(n * self._scale))
++
++    def _column(self, tk: Any, place: int, title: str) -> tuple[Any, Any]:
++        side = tk.Frame(self.window, bg=BACK)
++        side.grid(row=0, column=place, sticky="nsew", padx=(1, 1 if place else 0), pady=1)
++        self.window.grid_columnconfigure(place, weight=1, uniform="side")
++        side.grid_propagate(False)
++        head = tk.Label(side, text=title, fg=HEAD, bg=BACK, font=(FONT, 9, "bold"), anchor="w")
++        head.pack(fill="x", padx=self._px(12), pady=(self._px(6), self._px(2)))
++        box = tk.Text(side, bg=BACK, fg=PLAIN, font=(FONT, 11), wrap="word", relief="flat", bd=0, highlightthickness=0, width=1, height=1,
++                      spacing1=self._px(3), state="disabled", cursor="arrow")
++        box.pack(fill="both", expand=True, padx=self._px(12), pady=(0, self._px(8)))
++        box.tag_configure("time", foreground=DIM, font=(FONT, 8))
++        box.tag_configure("live", foreground=LIVE)
++        box.tag_configure("does", foreground=DIM, font=(FONT, 9))
++        return box, head
++
++    def place(self, bar_x: int, bar_y: int, bar_width: int) -> None:
++        """Above the bar and in the middle of it, or below it when there is no room."""
++        x = min(max(0, bar_x + (bar_width - self.width) // 2), max(0, self._screen[0] - self.width))
++        y = bar_y - self.height - self._px(GAP)
++        if y < 0:
++            y = bar_y + self._px(54 + GAP)
++        self.window.geometry(f"{self.width}x{self.height}+{x}+{y}")
++
++    def heard(self, text: str, *, final: bool) -> None:
++        """The sentence so far takes the place of what was shown of it; the whole one stays."""
++        self._write(self.said, text, "said" if final else "live")
++
++    def says(self, text: str) -> None:
++        self._write(self.answers, text, "says")
++
++    def does(self, what: str, text: str) -> None:
++        self._write(self.answers, doing(what, text), "does")
++
++    def state(self, name: str) -> None:
++        self._state.configure(text=f"它 · {STATES.get(name.lower(), name)}")
++
++    def scroll(self, lines: int) -> None:
++        for box in (self.said, self.answers):
++            box.yview_scroll(lines, "units")
++        self._follow = all(box.yview()[1] >= 0.999 for box in (self.said, self.answers))
++
++    def _write(self, box: Any, text: str, tag: str) -> None:
++        if not text.strip():
++            return
++        box.configure(state="normal")
++        if box is self.said and box.tag_ranges("live"):
++            box.delete("live.first", "live.last")
++        now = time.strftime("%H:%M ")
++        box.insert("end", now, ("time", tag), text.strip() + "\n", tag)
++        box.configure(state="disabled")
++        if self._follow:
++            box.see("end")
++
++
++def _behind_the_mouse(win: Any) -> None:
++    """Clicks go to what is behind it, it never takes the keyboard, and it is missing from every screenshot."""
++    if sys.platform != "win32":
++        return
++    from ctypes import wintypes
++
++    user32 = ctypes.WinDLL("user32")
++    window = wintypes.HWND(user32.GetParent(wintypes.HWND(win.winfo_id())) or win.winfo_id())
++    layered, through, tool, no_focus = 0x80000, 0x20, 0x80, 0x8000000
++    user32.SetWindowLongW(window, -20, user32.GetWindowLongW(window, -20) | layered | through | tool | no_focus)
++    user32.SetLayeredWindowAttributes(window, 0, round(ALPHA * 255), 2)
++    user32.SetWindowDisplayAffinity(window, 0x11)  # WDA_EXCLUDEFROMCAPTURE
+diff --git a/tests/test_talk_panel.py b/tests/test_talk_panel.py
+new file mode 100644
+index 0000000..5acd8b7
+--- /dev/null
++++ b/tests/test_talk_panel.py
+@@ -0,0 +1,160 @@
++"""The two columns above the bar: the user's words on the left, answers, steps and state on the right."""
++from __future__ import annotations
++
++import asyncio
++import ctypes
++import queue
++import sys
++import threading
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, Mock
++
++import pytest
++
++from skydive_agent.api.skydive_session import SkydiveAppSession
++from skydive_agent.talk_panel import LONGEST, TalkPanel, doing
++from skydive_agent.types import EngineEvent
++from windows.miniskydive_win import MiniSkydiveWindowsClient
++
++
++@pytest.mark.parametrize("what, text, line", [
++    ("action", "click 1088 350 left", "点 1088 350"),
++    ("action", 'type "hello"', '输入 "hello"'),
++    ("action", 'say "好了"', ""),  # comes as an answer
++    ("action", 'open_app "Chrome"', ""),
++    ("command", "dir C:\\Windows\n  /ad", "运行命令：dir C:\\Windows /ad"),
++    ("plan", "先打开设置", "打算：先打开设置"),
++    ("failed", "outside the picture", "没做成：outside the picture"),
++    ("plan", "  ", ""),
++])
++def test_a_step_is_one_line_for_the_user(what, text, line):
++    assert doing(what, text) == line
++
++
++def test_a_long_command_is_cut():
++    assert len(doing("command", "x" * 1000)) < LONGEST + 20
++
++
++@pytest.fixture(scope="module")
++def screen():
++    """One for all tests: Tk started again and again in one process sometimes does not find its own files."""
++    tk = pytest.importorskip("tkinter")
++    if sys.platform != "win32":
++        pytest.skip("shown on Windows only")
++    try:
++        root = tk.Tk()
++    except tk.TclError as exc:
++        pytest.skip(f"no screen: {exc}")
++    root.withdraw()
++    yield tk, root
++    root.destroy()
++
++
++@pytest.fixture
++def panel(screen):
++    shown = TalkPanel(*screen, 1.0, (1920, 1080))
++    shown.window.geometry("980x210+-9000+-9000")
++    shown.window.update()
++    yield shown
++    shown.window.destroy()
++
++
++def lines(box) -> list[str]:
++    return [line[6:] for line in box.get("1.0", "end").splitlines() if line]  # without the time
++
++
++def test_every_sentence_stays_and_the_unfinished_one_is_replaced(panel):
++    panel.heard("I think", final=False)
++    panel.heard("我觉得", final=False)
++    assert lines(panel.said) == ["我觉得"]
++    panel.heard("我觉得可以。", final=True)
++    panel.heard("打开", final=False)
++    panel.heard("打开设置。", final=True)
++    assert lines(panel.said) == ["我觉得可以。", "打开设置。"]
++
++
++def test_answers_never_cover_what_was_said(panel):
++    panel.heard("打开设置。", final=True)
++    panel.does("action", "click 10 20 left")
++    panel.says("打开了。")
++    panel.state("Planning")
++    assert lines(panel.said) == ["打开设置。"]
++    assert lines(panel.answers) == ["点 10 20", "打开了。"]
++    assert panel._state.cget("text") == "它 · 看结果，想下一步"
++
++
++def test_it_follows_the_newest_line_unless_the_user_scrolled_back(panel):
++    for n in range(60):
++        panel.says(f"第 {n} 句")
++    panel.window.update()
++    assert panel.answers.yview()[1] == 1.0
++    panel.scroll(-20)
++    panel.window.update()
++    top = panel.answers.index("@0,0")
++    panel.says("新的")
++    panel.window.update()
++    assert panel.answers.index("@0,0") == top and panel.answers.yview()[1] < 1.0
++    panel.scroll(200)
++    panel.says("最新的")
++    panel.window.update()
++    assert panel.answers.yview()[1] == 1.0
++
++
++def test_the_mouse_goes_through_it_and_screenshots_miss_it(panel):
++    user32 = ctypes.windll.user32
++    window = user32.GetParent(panel.window.winfo_id()) or panel.window.winfo_id()
++    style, hidden = user32.GetWindowLongW(window, -20), ctypes.c_uint(0)
++    assert all(style & bit for bit in (0x80000, 0x20, 0x80, 0x8000000))
++    assert user32.GetWindowDisplayAffinity(window, ctypes.byref(hidden)) and hidden.value == 0x11
++
++
++@pytest.mark.parametrize("bar_y, y", [(962, 962 - 210 - 8), (100, 162)])
++def test_it_stands_above_the_bar_or_below_when_there_is_no_room(panel, bar_y, y):
++    panel.place(540, bar_y, 840)
++    panel.window.update()
++    assert panel.window.geometry() == f"980x210+470+{y}"
++    panel.window.geometry("980x210+-9000+-9000")
++
++
++def client(talk):
++    c = object.__new__(MiniSkydiveWindowsClient)
++    c.ui_queue, c.talk, c._show_caption = queue.Queue(), talk, Mock()
++    c._ink_items, c._cursor_item_ids, c._caption_ids = [], [], []
++    c.stop_flag = threading.Event()
++    c.stop_flag.set()
++    c._refresh_overlay_platform_mask = Mock()
++    return c
++
++
++def test_the_window_puts_each_message_on_its_side():
++    c = client(Mock())
++    for message in (("heard", ("打开", False)), ("heard", ("打开设置。", True)), ("doing", ("action", "click 1 2 left")), ("say", "好了")):
++        c.ui_queue.put(message)
++    c._ui_tick()
++    assert [(x.args, x.kwargs) for x in c.talk.heard.call_args_list] == [(("打开",), {"final": False}), (("打开设置。",), {"final": True})]
++    c.talk.does.assert_called_once_with("action", "click 1 2 left")
++    c.talk.says.assert_called_once_with("好了")
++    c._show_caption.assert_not_called()
++
++
++def test_without_the_panel_words_and_answers_are_captions():
++    c = client(None)
++    for message in (("heard", ("打开设置。", True)), ("doing", ("action", "click 1 2 left")), ("say", "好了")):
++        c.ui_queue.put(message)
++    c._ui_tick()
++    assert [x.args[0] for x in c._show_caption.call_args_list] == ["🎙 打开设置。", "好了"]
++
++
++def test_the_server_tells_the_window_what_it_does():
++    session = SimpleNamespace(
++        emit=AsyncMock(), set_label=AsyncMock(), append_task_note=Mock(), runtime=SimpleNamespace(_state="running"), _step_fast_said=False)
++    events = [
++        ("action.emit", {"step": 1, "raw": "click 1 2 left", "verb": "click"}), ("action.result", {"ok": True, "error": None}),
++        ("action.result", {"ok": False, "error": "outside"}), ("bash.started", {"step": 1, "command": "dir"}),
++        ("reflection.json", {"decision": {"next_action_plan": "再点一次", "should_continue": True}}),
++        ("reflection.json", {"decision": {"next_action_plan": 'say "好了" and done', "task_completed": True}}),
++    ]
++    for kind, data in events:
++        asyncio.run(SkydiveAppSession._on_runtime_event(session, EngineEvent(type=kind, data=data)))
++    told = [(x.kwargs["what"], x.kwargs["text"]) for x in session.emit.await_args_list if x.args == ("agent.doing",)]
++    assert told == [("action", "click 1 2 left"), ("failed", "outside"), ("command", "dir"), ("plan", "再点一次")]
+diff --git a/windows/miniskydive_win.py b/windows/miniskydive_win.py
+index 33b1752..e88b423 100644
+--- a/windows/miniskydive_win.py
++++ b/windows/miniskydive_win.py
+@@ -40,6 +40,7 @@ from skydive_agent.actions.windows_executor import (
+     relaunch_windows_as_admin,
+ )
+ from skydive_agent.api.skydive_session import resample_pcm16
++from skydive_agent.talk_panel import TalkPanel
+ from skydive_agent.types import ScreenFrame
+ 
+ MEDIA_HEADER = struct.Struct(">BdI")
+@@ -328,6 +329,8 @@ class _FramePublisher:
+ 
+ 
+ class MiniSkydiveWindowsClient:
++    talk: TalkPanel | None = None  # without it (no tkinter, not Windows) words and answers are captions on the screen
++
+     def __init__(
+         self,
+         ws_url: str,
+@@ -372,6 +375,7 @@ class MiniSkydiveWindowsClient:
+ 
+         self._drag_origin = (0, 0)
+         self._build_floating_bar()
++        self._build_talk_panel()
+         self._layout_floating_bar()
+         self._build_overlay_window()
+ 
+@@ -397,6 +401,15 @@ class MiniSkydiveWindowsClient:
+         bx = max(16, (self.screen_w - bar_w) // 2)
+         by = max(32, self.screen_h - bar_h - self._sp(64))
+         self.root.geometry(f"{bar_w}x{bar_h}+{bx}+{by}")
++        if self.talk is not None:
++            self.talk.place(bx, by, bar_w)
++
++    def _build_talk_panel(self) -> None:
++        if sys.platform != "win32" or not hasattr(self.tk, "Text"):
++            return
++        self.talk = TalkPanel(self.tk, self.root, self.dpi_scale, (self.screen_w, self.screen_h))
++        for widget in (self.bar_frame, self.dot_lbl, self.state_lbl, self.entry):
++            widget.bind("<MouseWheel>", lambda event: self.talk.scroll(-1 if event.delta > 0 else 1))
+ 
+     def _build_floating_bar(self) -> None:
+         tk = self.tk
+@@ -524,6 +537,8 @@ class MiniSkydiveWindowsClient:
+         nx = event.x_root - self._drag_origin[0]
+         ny = event.y_root - self._drag_origin[1]
+         self.root.geometry(f"+{nx}+{ny}")
++        if self.talk is not None:
++            self.talk.place(nx, ny, self.root.winfo_width())
+ 
+     def _post_net(self, kind: str, payload: Any) -> bool:
+         loop, out_queue = self.net_loop, self.out_queue
+@@ -561,6 +576,8 @@ class MiniSkydiveWindowsClient:
+     def _apply_status_badge(self, lbl: str, label: str | None = None) -> None:
+         self.status_label = lbl
+         self.state_lbl.configure(text=lbl.upper()[:12])
++        if self.talk is not None:
++            self.talk.state(lbl)
+         low = (label or lbl).lower()
+         is_work = low in ("working", "action", "thinking", "planning", "search", "tool")
+         if is_work:
+@@ -936,7 +953,7 @@ class MiniSkydiveWindowsClient:
+         if not text.strip():
+             return
+         cx = self.screen_w // 2
+-        cy = self.screen_h - 148
++        cy = self.screen_h - 148 - (self.talk.height if self.talk is not None else 0)
+         tid = self.canvas.create_text(
+             cx,
+             cy,
+@@ -1045,7 +1062,18 @@ class MiniSkydiveWindowsClient:
+             elif kind == "ink":
+                 self._apply_ink(payload)
+             elif kind == "say":
+-                self._show_caption(str(payload), 7000)
++                if self.talk is not None:
++                    self.talk.says(str(payload))
++                else:
++                    self._show_caption(str(payload), 7000)
++            elif kind == "heard":
++                text, final = payload
++                if self.talk is not None:
++                    self.talk.heard(text, final=final)
++                else:
++                    self._show_caption(f"🎙 {text}", 7000)
++            elif kind == "doing" and self.talk is not None:
++                self.talk.does(*payload)
+             elif kind == "ripple":
+                 self._show_ripple(int(payload[0]), int(payload[1]))
+             elif kind == "cursor":
+@@ -1367,7 +1395,9 @@ class MiniSkydiveWindowsClient:
+                             elif etype == "live.transcript":
+                                 t_txt = str(d.get("text") or "").strip()
+                                 if t_txt:
+-                                    self.ui_queue.put(("say", f"🎙 {t_txt}"))
++                                    self.ui_queue.put(("heard", (t_txt, bool(d.get("final")))))
++                            elif etype == "agent.doing":
++                                self.ui_queue.put(("doing", (str(d.get("what") or ""), str(d.get("text") or ""))))
+                             elif etype == "ink.draw":
+                                 self.ui_queue.put(("ink", d))
+                             elif etype == "say":

@@ -274,6 +274,7 @@ class HistoryStore:
             datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
         )
         self.include_legacy_sessions = include_legacy_sessions
+        self.shown_from = 0.0  # a model on another computer sees nothing recorded before it was chosen
         base_runs = Path(runs_dir).expanduser()
         try:
             candidate_frames = base_runs / self.session_id / "frames"
@@ -496,7 +497,15 @@ class HistoryStore:
         self._entry_cache[key] = (st.st_mtime_ns, st.st_size, entries)
         return entries
 
-    def _all_entries(self, *, max_legacy_sessions: int = 30) -> list[tuple[datetime, list[str], Path]]:
+    @property
+    def told_path(self) -> str:
+        """Where the model is told the history lies. The whole path has the user's name in it; commands run in that folder anyway."""
+        return "history.txt" if self.shown_from else str(self.history_path)
+
+    def _all_entries(self) -> list[tuple[datetime, list[str], Path]]:
+        return [e for e in self._recorded_entries() if e[0].timestamp() >= self.shown_from]
+
+    def _recorded_entries(self, *, max_legacy_sessions: int = 30) -> list[tuple[datetime, list[str], Path]]:
         """Return chronological entries from this timeline (and recent sibling sessions when unified)."""
         if not self.include_legacy_sessions or not self.runs_root.is_dir():
             return self._parse_entries_from_file(self.history_path, self.session_dir)
@@ -621,7 +630,7 @@ class HistoryStore:
                 user_items.append(f"#{idx}@{dt.strftime('%m-%d %H:%M:%S')}:{snippet}")
         tail_users = " ; ".join(user_items[-max_user_items:])
         summary = (
-            f"Archived memory (`{self.session_dir}`: `history.txt`, `events.jsonl`, `frames/`): "
+            f"Archived memory{'' if self.shown_from else f' (`{self.session_dir}`: `history.txt`, `events.jsonl`, `frames/`)'}: "
             f"time={start_s}..{end_s}, entries=1..{len(entries)}, screenshots={n_frames}."
         )
         if tail_users:

@@ -10,18 +10,21 @@ Supports two execution modes against the SAME deployed model & shared KV-cache p
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
 import time
 import uuid
 from contextlib import aclosing
-from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Callable, Protocol
+from dataclasses import dataclass, field, replace
+from typing import Any, AsyncIterator, Awaitable, Callable, Protocol
 
 import httpx
 
 from ..config import LLMConfig, sanitize_api_token, sanitize_ascii_field
+from .dialects import PLAIN, Dialect, dialect_of
+from .thousandths import for_model, plan_to_pixels, to_pixels
 
 
 class _Patient(httpx.AsyncHTTPTransport):
@@ -65,6 +68,19 @@ _CHECK_SCHEMA = {
 }
 
 
+def _is_cleanup(messages: list[dict[str, Any]]) -> bool:
+    return bool(messages) and "[MODE: LOW_THINK_STATE_CLEANUP]" in str(messages[-1].get("content"))[:200]
+
+
+def _has_the_form(content: str, messages: list[dict[str, Any]]) -> bool:
+    """Is this the JSON object that was asked for?"""
+    try:
+        found = json.loads(content[content.index("{") : content.rindex("}") + 1])
+    except ValueError:
+        return False
+    return isinstance(found, dict) and (_is_cleanup(messages) or bool({"task_completed", "should_continue", "need_continue"} & found.keys()))
+
+
 def _last_words(messages: list[dict[str, Any]]) -> str:
     """What is new in this call: the text of the last message, with a mark for each picture."""
     content = messages[-1].get("content") if messages else ""
@@ -80,6 +96,22 @@ class LLMCallResult:
     elapsed_ms: float = 0.0
     ttft_ms: float | None = None
     usage: dict[str, Any] = field(default_factory=dict)
+    taken: int = 0  # sentences of the user that came while it was thought out and are part of it
+
+
+class Cut(str):
+    """In a stream of an answer: what stood before was cut off here, and the answer begins anew with `count` more sentences."""
+
+    count: int
+
+    def __new__(cls, count: int) -> "Cut":
+        made = super().__new__(cls, "\n# cut off: the user has said something more\n")
+        made.count = count
+        return made
+
+
+MAX_CUTS = 6  # then an answer is written to its end
+END = object()
 
 
 class DualModeLLM(Protocol):
@@ -114,6 +146,9 @@ class UnifiedDualModeLLM:
         self._dedup_enabled: bool = False
         self._uploaded_img_keys: set[str] = set()
         self._fallback_active: bool = False
+        self._answering, self._cuts = False, 0
+        self._news: list[str] = []  # said while the present answer is being written
+        self._news_came = asyncio.Event()
 
     def for_session(self, session_id: str) -> "UnifiedDualModeLLM":
         """Create a lightweight session-isolated client sharing the underlying HTTP pool."""
@@ -218,14 +253,12 @@ class UnifiedDualModeLLM:
         base = sanitize_ascii_field(self.cfg.base_url).rstrip("/")
         return f"{base}/chat/completions"
 
-    def _supports_template_kwargs(self) -> bool:
-        d = (self.cfg.dialect or "").strip().lower()
-        u = (self.cfg.base_url or "").strip().lower()
-        if d in ("openai", "gemini", "openai_realtime", "gemini_live"):
-            return False
-        if "api.openai.com" in u or "generativelanguage.googleapis.com" in u or self._is_opencode_endpoint():
-            return False
-        return True
+    @property
+    def _dialect(self) -> Dialect:
+        """How this model is spoken to. A public service of others never gets what only one's own server knows."""
+        found, url = dialect_of(self.cfg), (self.cfg.base_url or "").strip().lower()
+        others = "api.openai.com" in url or "generativelanguage.googleapis.com" in url or self._is_opencode_endpoint()
+        return PLAIN if others and "chat_template_kwargs" in found.fast(self.cfg) else found
 
     def build_fast_action_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -236,17 +269,11 @@ class UnifiedDualModeLLM:
             "max_tokens": self.cfg.action_max_tokens,
             "temperature": 0.1,
         }
-        if self._supports_template_kwargs():
-            template_kwargs: dict[str, Any] = {"enable_thinking": False}
-            if self.cfg.dialect.lower() == "deepseek":
-                template_kwargs["thinking_mode"] = "chat"
-            payload["chat_template_kwargs"] = template_kwargs
-        return payload
+        return {**payload, **self._dialect.fast(self.cfg)}
 
     def _check_format(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
-        """Qwen4 runs on engines that enforce a schema. The state cleanup is asked through here too and answers other fields."""
-        cleanup = bool(messages) and "[MODE: LOW_THINK_STATE_CLEANUP]" in str(messages[-1].get("content"))[:200]
-        if self.cfg.dialect.lower() == "qwen4" and not cleanup:
+        """The state cleanup is asked through here too and answers other fields."""
+        if self._dialect.schema and not _is_cleanup(messages):
             return {"type": "json_schema", "json_schema": {"name": "check", "schema": _CHECK_SCHEMA}}
         return {"type": "json_object"}
 
@@ -259,17 +286,7 @@ class UnifiedDualModeLLM:
             "max_tokens": self.cfg.reflect_max_tokens,
             "response_format": self._check_format(messages),
         }
-        if self._supports_template_kwargs():
-            template_kwargs: dict[str, Any] = {
-                "enable_thinking": True,
-                "reasoning_effort": self.cfg.reflect_reasoning_effort,
-            }
-            if self.cfg.dialect.lower() == "deepseek":
-                template_kwargs["thinking_mode"] = "thinking"
-            else:
-                payload["reasoning_effort"] = self.cfg.reflect_reasoning_effort
-            payload["chat_template_kwargs"] = template_kwargs
-        return payload
+        return {**payload, **self._dialect.check(self.cfg)}
 
     def _report(self, call: str, messages: list[dict[str, Any]], start: float, error: BaseException | None = None, **more: Any) -> None:
         if self.on_call is not None:
@@ -287,7 +304,7 @@ class UnifiedDualModeLLM:
     async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
         start, answer, error = time.perf_counter(), [], None
         try:
-            async with aclosing(self._stream_fast_action(messages)) as pieces:
+            async with aclosing(self._stream_with_news(messages)) as pieces:
                 async for piece in pieces:
                     answer.append(piece)
                     yield piece
@@ -296,6 +313,93 @@ class UnifiedDualModeLLM:
             raise
         finally:
             self._report("fast", messages, start, error, first_ms=self.last_ttft_ms, usage=dict(self.last_usage), answer="".join(answer))
+
+    # ------------------------------------------------------------------ words that come while the model answers
+    reads_ahead = False  # True: `read_ahead` lets the model read the screen before the request is complete
+
+    async def read_ahead(self, messages: list[dict[str, Any]], image: bytes) -> bool:
+        return False
+
+    async def take_in(self, text: str) -> bool:
+        """Words for the answer that is being written: it stops there and begins anew, knowing them. False: nothing is being
+        written, so they belong into the next question."""
+        if not self._answering or self._cuts >= MAX_CUTS:
+            return False
+        self._news = [*self._news, text]
+        self._news_came.set()
+        return True
+
+    def _begin_answer(self) -> None:
+        self._answering, self._cuts, self._news = True, 0, []
+        self._news_came.clear()
+
+    def _next_news(self) -> list[str]:
+        """What has come since; with nothing new the answer is over and takes no more."""
+        news, self._news = self._news, []
+        self._news_came.clear()
+        self._answering, self._cuts = bool(news), self._cuts + bool(news)
+        return news
+
+    async def _or_news(self, work: Awaitable[Any]) -> Any:
+        """The result of `work`, or None when the user has said something."""
+        job, news = asyncio.ensure_future(work), asyncio.ensure_future(self._news_came.wait())
+        try:
+            await asyncio.wait({job, news}, return_when=asyncio.FIRST_COMPLETED)
+            return None if self._news_came.is_set() else job.result()
+        finally:
+            for task in (job, news):
+                task.cancel()
+            await asyncio.gather(job, news, return_exceptions=True)
+
+    async def _stream_with_news(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+        self._begin_answer()
+        try:
+            while True:
+                written: list[str] = []
+                async with aclosing(self._stream_in_pixels(messages)) as pieces:
+                    while (piece := await self._or_news(anext(pieces, END))) is not None and piece is not END:
+                        written.append(piece)
+                        yield piece
+                if not (news := self._next_news()):
+                    return
+                cut = Cut(len(news))
+                messages = [*messages, {"role": "assistant", "content": "".join(written) + cut}, {"role": "user", "content": "\n".join(news)}]
+                yield cut
+        finally:
+            self._answering = False
+
+    async def _check_with_news(self, messages: list[dict[str, Any]]) -> LLMCallResult:
+        self._begin_answer()
+        taken = 0
+        try:
+            while True:
+                res = await self._or_news(self._check_in_pixels(messages))
+                if not (news := self._next_news()):
+                    return replace(res, taken=taken)
+                taken += len(news)
+                messages = [*messages, {"role": "assistant", "content": Cut(len(news)).strip()}, {"role": "user", "content": "\n".join(news)}]
+        finally:
+            self._answering = False
+
+    async def _stream_in_pixels(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+        """The answer line by line when its places have to be translated, else as it comes."""
+        asked, size = for_model(messages) if self._dialect.thousandths else (messages, None)
+        rest = ""
+        async with aclosing(self._stream_fast_action(asked)) as pieces:
+            async for piece in pieces:
+                if size is None:
+                    yield piece
+                    continue
+                *lines, rest = (rest + piece).split("\n")
+                for line in lines:
+                    yield to_pixels(line, size) + "\n"
+        if rest and size is not None:
+            yield to_pixels(rest, size)
+
+    async def _check_in_pixels(self, messages: list[dict[str, Any]]) -> LLMCallResult:
+        asked, size = for_model(messages) if self._dialect.thousandths else (messages, None)
+        res = await self._reflect_low_thinking(asked)
+        return res if size is None else replace(res, content=plan_to_pixels(res.content, size))
 
     async def _stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
         await self._ensure_dedup_probe()
@@ -360,9 +464,9 @@ class UnifiedDualModeLLM:
 
     async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
         start = time.perf_counter()
-        call = "cleanup" if "[MODE: LOW_THINK_STATE_CLEANUP]" in _last_words(messages)[:200] else "check"
+        call = "cleanup" if _is_cleanup(messages) else "check"
         try:
-            res = await self._reflect_low_thinking(messages)
+            res = await (self._reflect_low_thinking(messages) if call == "cleanup" else self._check_with_news(messages))
         except BaseException as exc:
             self._report(call, messages, start, exc)
             raise
@@ -409,8 +513,9 @@ class UnifiedDualModeLLM:
         msg = choices[0].get("message") if choices else {}
         content = (msg.get("content") or "").strip() if isinstance(msg, dict) else ""
         reasoning = (msg.get("reasoning_content") or msg.get("reasoning") or "").strip() if isinstance(msg, dict) else ""
-        if not content:
-            # Reasoning hit reflect_max_tokens inside <think>; rescue strict JSON immediately with thinking disabled.
+        if not _has_the_form(content, messages):
+            # Reasoning hit reflect_max_tokens inside <think>, or the answer has another form (DeepSeek sometimes writes a tool
+            # call). Ask at once for the JSON, with thinking disabled; the wrong answer stays out of the conversation.
             rescue_msgs = list(wire_msgs) + [
                 {
                     "role": "user",
@@ -424,13 +529,14 @@ class UnifiedDualModeLLM:
             rescue_payload = self.build_fast_action_payload(rescue_msgs)
             rescue_payload["stream"] = False
             rescue_payload.pop("stream_options", None)
-            rescue_payload["max_tokens"] = 512
+            rescue_payload["max_tokens"] = 2048  # room for a command
             rescue_payload["response_format"] = self._check_format(messages)
             r2 = await self._client.post(self._endpoint(), headers=self._headers(), json=rescue_payload)
             if r2.status_code < 400:
                 c2 = r2.json().get("choices") or []
                 m2 = c2[0].get("message") if c2 else {}
-                content = (m2.get("content") or "").strip() if isinstance(m2, dict) else ""
+                second = (m2.get("content") or "").strip() if isinstance(m2, dict) else ""
+                content = second if second and (not content or _has_the_form(second, messages)) else content
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return LLMCallResult(
             content=content,
@@ -446,11 +552,9 @@ class UnifiedDualModeLLM:
         warms BOTH the fast (`chat`) and slow (`thinking/low`) prefix trees so the next fast AND
         slow calls both hit 100% of the rolled-over KV cache immediately.
         """
-        import asyncio
-
         start = time.perf_counter()
         await self._ensure_dedup_probe()
-        req_msgs = list(messages)
+        req_msgs = for_model(messages)[0] if self._dialect.thousandths else list(messages)
         if not req_msgs or req_msgs[-1].get("role") != "user":
             req_msgs.append({"role": "user", "content": "[PREFILL]"})
         req_msgs, newly_sent = self._compress_images(req_msgs)
@@ -466,7 +570,7 @@ class UnifiedDualModeLLM:
         fast_payload["max_tokens"] = 1
 
         t0 = time.perf_counter()
-        if self.cfg.dialect.lower() == "deepseek":
+        if self._dialect.two_openings:
             slow_payload = self.build_low_reflect_payload(req_msgs)
             slow_payload.pop("response_format", None)
             slow_payload["max_tokens"] = 1

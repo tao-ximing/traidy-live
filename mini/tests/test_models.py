@@ -184,7 +184,7 @@ def test_only_what_was_chosen_with_the_last_words_is_carried_out(tmp_path):
 
 # ------------------------------------------------------------------ the conversation that stays open in the engine
 class Engine:
-    """Behind desk-next/stream_server.py: one conversation, its turns, and answers in the order given."""
+    """Behind voice/stream_server.py: one conversation, its turns, and answers in the order given."""
 
     def __init__(self, *answers, broken=()):
         self.answers, self.broken, self.ops, self.turns, self.words, self.plain = list(answers), broken, [], [], asyncio.Event(), 0

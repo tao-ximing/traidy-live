@@ -1,8 +1,14 @@
+# records, with pictures of the screen and sound
 runtime/
+runs/
+/eval/bench/
+# made on this computer
+.venv/
 __pycache__/
 *.pyc
-.venv/
 .pytest_cache/
-/bench/
-/miniskydive/
-/miniskydive-latest/
+.ruff_cache/
+.mypy_cache/
+# keys
+.env
+.env.local

@@ -1,4 +1,4 @@
-"""One conversation that stays open in the engine, for the local Qwen4 behind desk-next/stream_server.py (dialect `qwen4_live`).
+"""One conversation that stays open in the engine, for the local Qwen4 behind voice/stream_server.py (dialect `qwen4_live`).
 
 The shell still hands over its whole message list with every question. Only what the engine has not read yet is sent. The screen
 is read while the user is still speaking, and words that come while an answer is being written go into it at once. When the memory

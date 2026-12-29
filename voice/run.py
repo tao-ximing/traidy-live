@@ -10,8 +10,9 @@ HTTP=requests.Session()
 HTTP.trust_env=False
 
 @contextmanager
-def service(name,folder,*,realtime=False,steady=False):
-    """steady: one request at a time, seen images kept, one prompt opening for actions and checks (steady.py)."""
+def service(name,folder,*,realtime=False,steady=False,slots=1):
+    """steady: one request at a time, seen images kept, one prompt opening for actions and checks (steady.py).
+    slots: how many prompts a llama.cpp server keeps, so that one does not push out another."""
     key=USES[name]
     weight=Path(resolve(key))
     if not weight.is_file(): raise FileNotFoundError(weight)
@@ -25,7 +26,7 @@ def service(name,folder,*,realtime=False,steady=False):
     if name!="q4":
         binary=os.environ.get("LLAMA_SERVER",str(WORK/"shared/llama.cpp-b11193/llama-server.exe"))
         cmd=[binary,"-m",str(weight),"--mmproj",resolve(key,"mmproj"),"--alias",name,
-             "-ngl","999","-c","8192","-np","1","-fa","on","--jinja","--host","127.0.0.1",
+             "-ngl","999","-c","8192","-np",str(slots),"-fa","on","--jinja","--host","127.0.0.1",
              "--port",str(port),"--no-webui"]
         if name=="h35":cmd+=["--n-cpu-moe","24"]
     else:
@@ -38,6 +39,7 @@ def service(name,folder,*,realtime=False,steady=False):
         # Left alone it fills free memory (16 GB) and starves whatever is opened next. The experts need 7.4 GB; at 8 the
         # answers were as fast (22 screens each: median 693 ms against 680) and 4 GB more stayed free.
         if room: room["resident-budget-gib"]=float(os.environ.get("BASALT_RAM_GIB","8"))
+        if os.environ.get("BASALT_VRAM_RESERVE_MIB"): room["vram-reserve-mib"]=int(os.environ["BASALT_VRAM_RESERVE_MIB"])
         config.write_text(json.dumps(dict(version=2,models=[{**room,"model":str(weight),"alias":alias,"gpu":0,"kv":"int8","max-context":int(os.environ.get("BASALT_MAX_CONTEXT","16384")),"vision":"dynamic","reasoning-effort":"low"}],server={"port":port})))
         bins=[cwd/".venv/Lib/site-packages/nvidia/cu13/bin/x86_64",Path(os.environ["LOCALAPPDATA"])/"Strata/components/engine/0.1.73-windows-x86_64-cuda-cuda13",cwd/".venv/Scripts"]
         env["PATH"]=os.pathsep.join(map(str,bins))+os.pathsep+env["PATH"]

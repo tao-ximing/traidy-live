@@ -60,6 +60,8 @@ _TABLE = {
     "openai": PLAIN,
     "openai_realtime": PLAIN,
     "gemini_live": PLAIN,
+    # hears, sees and operates over an open line of its own (../qura); nothing is asked of it through `client.py`
+    "gemini_operator": Dialect(fast=lambda cfg: {}, check=lambda cfg: {}),
 }
 
 

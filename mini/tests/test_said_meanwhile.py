@@ -111,6 +111,25 @@ def test_a_click_chosen_before_the_sentence_is_not_carried_out(tmp_path):
     assert any("不对，点取消那个按钮" in t for t in engine.asked + engine.fast_asked)
 
 
+def test_what_was_not_carried_out_is_not_said_to_be_done(tmp_path):
+    """2026-12-25: the keys of a combo were dropped because the user spoke, and "Combo cast on the dummy" was said all the same."""
+    async def go():
+        engine = Engine([answer(done=True)], fast=['say "先看一下"\nclick 10 10\nwait 100\nsay "点好了"\ndone "ok"', 'done "ok"'])
+        rt, results, told = start(tmp_path, engine), [], []
+        rt.on_event(lambda e: results.append(e.data["raw"]) if e.type == "action.result" else None)
+        rt.on_event(lambda e: told.append(e.data["text"]) if e.type == "assistant.reply" else None)
+        rt.on_event(lambda e: rt.set_soft_pause(True) if e.type == "task.started" else None)
+        task = asyncio.create_task(rt.submit_text("点一下保存", wait=True))
+        await asyncio.sleep(0.3)
+        await rt.submit_text("顺序是对的", wait=False)
+        await task
+        await rt.aclose()
+        return results, told, engine
+    results, told, engine = asyncio.run(go())
+    assert told == ["先看一下"] and results[0].startswith("say") and not any(r.startswith(("click", "wait")) for r in results)
+    assert "still to be done" in engine.fast_asked[1] and not engine.asked[1:]  # it is asked for the next action at once, not first for a check
+
+
 def test_stop_ends_the_task_and_its_command_at_once_and_go_on_takes_it_up_again(tmp_path):
     slow = f'"{sys.executable}" -c "import time; time.sleep(3); open(r\'{tmp_path / "late.txt"}\', \'w\')"'
 

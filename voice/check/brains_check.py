@@ -4,7 +4,7 @@
 
 The sentences are made-up speech. Clicks and keys go to the pages only; brains_serve.py carries nothing out. Every model gets a conversation of
 its own and one sentence before the tasks that is not counted. About a minute a model and round (BRAINS: only these, ROUNDS: which layouts and
-sentences, 0 1 2 …)."""
+sentences, 0 1 2 …, TASKS: only these, Press Ticks …)."""
 import argparse
 import asyncio
 import io
@@ -226,7 +226,7 @@ class Search(Page):
         return self.sent
 
 
-TASKS = (Press, Ticks, Leaf, Bill, Search)
+TASKS = tuple(t for t in (Press, Ticks, Leaf, Bill, Search) if t.__name__ in os.environ.get("TASKS", "Press Ticks Leaf Bill Search").split())
 HELLO = "你好，听得到我说话吗？"
 
 
@@ -423,7 +423,10 @@ if __name__ == "__main__":
     ap.add_argument("--max-edge")
     given = ap.parse_args()
     import brains as table
-    chosen, rounds = os.environ.get("BRAINS", " ".join(table.NAMES)).split(), [int(n) for n in os.environ.get("ROUNDS", "0").split()]
+    chosen, rounds = os.environ.get("BRAINS", " ".join(b[0] for b in (*table.LOCAL, *table.AWAY))).split(), [int(n) for n in os.environ.get("ROUNDS", "0").split()]
+    by_itself = {b[0] for b in table.HEARS}
+    if not_here := [n for n in chosen if n in by_itself | {b[0] for b in table.POINTED if b[2] in by_itself}]:
+        raise SystemExit(f"{', '.join(not_here)}: reads the text of the real window in front and sends it; that is no drawn page")
     pages = [kind(n * 100 + i) for n in rounds for i, kind in enumerate(TASKS)]
     sounds = speech({(HELLO, ZH)} | {(t, p.voice) for p in pages for t in (p.say, p.later) if t})
     rows = asyncio.run(run(given.url, chosen, rounds, sounds))

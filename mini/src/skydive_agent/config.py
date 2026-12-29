@@ -58,6 +58,8 @@ class LLMConfig:
     api_key_env: str = "SKYDIVE_API_TOKEN"
     api_key_value: str = ""
     api_key_cleared: bool = False
+    thinker: str = ""  # the model that a live one asks when it has to think
+    pointer: str = ""  # address of the small local model that finds places by the words on them (llm/pointer.py)
     other_keys: tuple[str, ...] = field(default=(), repr=False)  # of the models that can be switched to: kept out of every log
     fallback_base_url: str = ""
     fallback_model: str = ""
@@ -101,6 +103,8 @@ class ContextConfig:
     prefill_on_rollover: bool = True
     max_summary_chars: int = 3200
     image_token_estimate: int = 900
+    old_picture_edge: int = 0  # when the history is cut, pictures before the last `full_pictures` get this many pixels on the long side; 0 = never
+    full_pictures: int = 2
     runs_dir: str = "runs"
     persistent_desktop_memory: bool = True
     desktop_memory_id: str = "desktop"
@@ -162,6 +166,7 @@ class AgentConfig:
     virtual_cursor: bool = True  # Show smooth click-through AI virtual pointer overlay on desktop shells
     post_action_settle_ms: int = 250
     post_action_fresh_timeout_ms: int = 400
+    repeat_hold_ms: int = 0  # the same action again on a screen that has not changed waits up to this long after the first (repeats.py); 0 = never
     auto_capture_screen: bool = False
     # Continuous visual screen-change trigger (audio + vision dual-driven)
     proactive_screen_watch: bool = False

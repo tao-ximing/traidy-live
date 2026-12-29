@@ -36,7 +36,7 @@ from ..llm.realtime_bridge import resolve_realtime_provider
 from .console_ui import CONSOLE_HTML
 from .brains import Brain, read_brains
 from .own_pages import OwnPagesOnly
-from .skydive_session import SkydiveAppSession
+from .skydive_session import OPERATORS, SkydiveAppSession
 
 _SAFE_SID_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _UNICODE_DASH_RE = re.compile(r"[\u2010-\u2015\u2212\ufe58\ufe63\uff0d]")
@@ -327,6 +327,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             name = body.get("use")
             if name is not None and name not in given:
                 raise ValueError(f"no such model here: {name}")
+            if name is not None and given[name].hears and given[name].dialect not in OPERATORS:
+                raise ValueError(f"{name} operates by itself, and its way of working is not plugged in here")
         except (ValueError, TypeError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         if given is not brains:
@@ -343,6 +345,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 r.use_brain(brain)
             in_use["name"] = name
             for sess in list(sessions._app_sessions.values()):
+                await sess.notify_config_updated()  # an open line to the model before is closed
                 await sess.emit("brain.used", **brain.shown())
         return await get_brains(req)
 

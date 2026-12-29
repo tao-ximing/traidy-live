@@ -3,7 +3,8 @@
   python mini_voice.py [--brain NAME] [--seconds N]      the ✕ on its bar ends everything; --seconds ends it by itself (to check that it starts)
 
 The button on the bar switches the model at any time. With the local Qwen4 (the default) nothing leaves this computer; with the others
-the words and the screenshots go to their service, but nothing from before the switch does.
+the words and the screenshots go to their service, but nothing from before the switch does. With gemini-live the sound of the microphone and
+the picture of the screen go to Google all the time it is on. Started with it, nothing local is loaded, and the button offers only its kind.
 
 Speaking while it works adds to the task; "停" or "等一下" as a whole sentence stops it, "继续" goes on; Esc stops too.
 Everything it did: runtime/voice/runs/desktop/journal.jsonl (python -m skydive_agent.context.journal FILE --read)."""
@@ -80,27 +81,24 @@ def main() -> int:
     ap.add_argument("--runs", type=Path, default=OUT / "runs")
     given = ap.parse_args()
     seconds = given.seconds
+    by_itself = given.brain in {b[0] for b in brains.HEARS}  # it needs no recognizer
+    if given.brain not in {b["name"] for b in (*brains.offered("", ""), *brains.pointed(""))}:
+        raise SystemExit(f"{given.brain}: 环境变量里没有它的 key")
     for folder in (given.runs, HERE / "runtime/sky_app"):  # sky_ears.py writes its log into the second
         folder.mkdir(parents=True, exist_ok=True)
     config = OUT / "voice.toml"
     config.write_text(settings((MINI / "config.toml").read_text(encoding="utf-8"), given.runs.resolve()), encoding="utf-8")
     os.environ["BASALT_MAX_CONTEXT"] = str(WINDOW)
-    from run import service
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     url = f"http://127.0.0.1:{port}"
     with ExitStack() as stack:
-        print("1/3 耳朵（语音识别）…", flush=True)  # first: the engine then takes what is left of the memory
-        server = child(stack, "server", [given.server.resolve(), "serve", "--config", config, "--target", "windows", "--live", "--dialect", "qwen4", "--port", port], environment())
+        print("1/3 后台…" if by_itself else "1/3 耳朵（语音识别）…", flush=True)  # first: the engine then takes what is left of the memory
+        server = child(stack, "server", [given.server.resolve(), "serve", "--config", config, "--target", "windows", "--live", "--dialect", "qwen4", "--port", port,
+                                         *(["--no-ears"] if by_itself else [])], environment())
         wait_until_up(server, url)
-        print("2/3 千问…", flush=True)
-        endpoint, name = stack.enter_context(service("q4", OUT, steady=True))
-        offer = brains.offered(endpoint, name)
-        if given.brain not in [b["name"] for b in offer]:
-            raise SystemExit(f"{given.brain}: 环境变量里没有它的 key")
-        HTTP.post(url + "/v1/brains", json={"brains": offer, "use": given.brain}, timeout=30).raise_for_status()
-        first_picture(endpoint, name)
+        HTTP.post(url + "/v1/brains", json={"brains": models_up(stack, given.brain), "use": given.brain}, timeout=30).raise_for_status()
         print("3/3 窗口…", flush=True)
         bar = child(stack, "window", [given.window.resolve(), "--url", f"ws://127.0.0.1:{port}/v1/session", "--max-edge", SETTINGS["watch_max_edge"]],
                     {**environment(), "LOCALAPPDATA": str(OUT)})
@@ -113,6 +111,23 @@ def main() -> int:
             return 1
     print("已全部退出。", flush=True)
     return 0
+
+
+def models_up(stack: ExitStack, name: str) -> list[dict[str, str]]:
+    """Loads what this choice needs on this computer. Returns what can be switched between then."""
+    from run import service
+    if name in {b[0] for b in brains.LOCAL}:
+        print("2/3 千问…", flush=True)
+        engine = stack.enter_context(service("q4", OUT, steady=True))
+        first_picture(*engine)
+        return brains.offered(*engine)
+    if name in {b[0] for b in brains.POINTED}:
+        print("2/3 Holo（找位置）…", flush=True)
+        engine = stack.enter_context(service("h4", OUT, slots=2))
+        first_picture(*engine)
+        return [*brains.pointed(engine[0]), *brains.away()]
+    print("2/3 云端模型，本机不用装…", flush=True)
+    return brains.hearing() if name in {b[0] for b in brains.HEARS} else brains.away()
 
 
 def first_picture(endpoint: str, name: str) -> None:

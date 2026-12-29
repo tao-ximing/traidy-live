@@ -715,6 +715,12 @@ def recent_synthetic_esc(window_s: float = 0.20) -> bool:
     return (time.monotonic() - _LAST_SYNTHETIC_ESC_AT) <= window_s
 
 
+def expect_synthetic_esc() -> None:
+    """Our own Esc is about to be pressed by another process of ours (the bar): it does not mean that the user wants to stop."""
+    global _LAST_SYNTHETIC_ESC_AT
+    _LAST_SYNTHETIC_ESC_AT = time.monotonic()
+
+
 def _main_screen(monitors: list[dict[str, Any]]) -> dict[str, Any]:
     """The primary display, the one pointer and keyboard work on. `mss` lists all displays joined first, then each
     display in the order of Windows, where the primary one need not come first; it always begins at (0, 0)."""

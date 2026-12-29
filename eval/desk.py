@@ -23,7 +23,7 @@ import psutil
 HERE = Path(__file__).resolve().parent
 MINI = HERE.parent / "mini"
 SKY = Path(os.environ.get("SKY_SOURCE") or MINI)
-sys.path[:0] = [str(HERE / "vendor"), str(HERE.parent / "voice"), str(SKY / "src")]
+sys.path[:0] = [str(HERE.parent / "voice/vendor"), str(HERE.parent / "voice"), str(SKY / "src")]
 os.environ.pop("DESK_PERSONAL", None)  # the full lists of protect.py: the user's own browsers are closed too
 
 import desk_facts  # noqa: E402

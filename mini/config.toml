@@ -62,6 +62,7 @@ coord_space = "pixel"
 dry_run = false
 post_action_settle_ms = 180
 post_action_fresh_timeout_ms = 400
+repeat_hold_ms = 0  # e.g. 4000: the same action again on a screen that has not answered yet waits this long after the first (agent/repeats.py); 0 = never
 auto_capture_screen = true
 # Continuous visual screen-change trigger (audio + vision dual-driven)
 # Off: it acts because the user spoke, not because something moved on the screen
@@ -86,6 +87,14 @@ slow_max_tool_rounds = 12
 
 # Prices for the log, per million tokens. A model on this computer costs nothing; a model not listed: cost unknown.
 # deepseek-flash: US dollars, off-peak, read 2026-12-24 (https://api-docs.deepseek.com/quick_start/pricing); at peak hours twice as much.
+# gemini-4-live: US dollars, paid tier, read 2026-12-25 (https://ai.google.dev/gemini-api/docs/pricing). gemini-3.8-flash, gemini-4-helium: the page could not be read, cost unknown.
+[prices.gemini-4-live]
+in = 0.75
+out = 4.5
+audio_in = 3.0
+image_in = 1.0
+audio_out = 12.0
+
 [prices.deepseek-flash]
 in = 0.15
 cached = 0.003

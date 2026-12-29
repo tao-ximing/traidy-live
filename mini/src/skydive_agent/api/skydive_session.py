@@ -19,6 +19,7 @@ import struct
 import sys
 import time
 import uuid
+from collections.abc import Callable
 from io import BytesIO
 from typing import Any
 
@@ -46,6 +47,9 @@ from ..types import ActionCommand, ActionResult, EngineEvent, ScreenFrame
 
 MEDIA_HEADER = struct.Struct(">BdI")
 MODES = {"dry-run", "background", "drive"}
+# A model that hears, sees and operates by itself brings a way of working of its own, in place of the runtime's loop. What makes it for a session
+# is plugged in from outside, by the dialect of the model: voice/mini_serve.py plugs in ../qura.
+OPERATORS: dict[str, Callable[["SkydiveAppSession"], Any]] = {}
 _VOICE_FILLERS = {
     "嗯", "啊", "呃", "哦", "唉", "喂", "うん", "ん", "あ",
     "uh", "um", "hm", "hmm", "ah", "oh", "okay", "ok", "yeah", "yep", "yes", "no", "can", "too", "p", "a", "i",
@@ -611,7 +615,7 @@ class SkydiveAppSession:
         self._has_emitted_ink: bool = False
         self._utterance_emitted_ink: bool = False
         self._esc_monitor: GlobalEscMonitor | None = None
-        self._realtime: RealtimeSessionBridge | None = None
+        self._realtime: Any = None  # a RealtimeSessionBridge, or what is plugged in (OPERATORS)
 
         # Build a session-scoped SkyDiveRuntime with isolated KV memory, history, VAD,
         # and per-session LLM headers/image-dedup tracking (reusing the HTTP pool + ASR client).
@@ -654,10 +658,25 @@ class SkydiveAppSession:
         return resolve_realtime_provider(self.runtime.cfg.llm) is not None
 
     async def notify_config_updated(self) -> None:
-        if self._realtime is not None:
-            await self._realtime.on_config_updated()
+        line = self._realtime
+        if line is None:
+            return
+        ours = isinstance(line, RealtimeSessionBridge)
+        if ours and not self._is_operator():
+            await line.on_config_updated()
+        elif ours or not line.fits():
+            self._realtime = None  # first, so that nothing more goes to it while it is being closed
+            await line.aclose()
 
-    def _ensure_realtime_bridge(self) -> RealtimeSessionBridge:
+    def _is_operator(self) -> bool:
+        """The model hears, sees and operates by itself."""
+        return self.runtime.cfg.llm.dialect in OPERATORS
+
+    def _ensure_realtime_bridge(self) -> Any:
+        if self._is_operator():
+            if self._realtime is None or isinstance(self._realtime, RealtimeSessionBridge):
+                self._realtime = OPERATORS[self.runtime.cfg.llm.dialect](self)
+            return self._realtime
         if self._realtime is None:
             async def _open_rt_task(title: str) -> None:
                 await self._close_active_tasks("stopped", outcome="superseded", reason="superseded_by_new_input")
@@ -1013,6 +1032,10 @@ class SkydiveAppSession:
             pass
 
     async def _start_task(self, text: str, *, source: str) -> None:
+        if self._is_operator():
+            self._watch_paused_by_escape = False
+            await self._ensure_realtime_bridge().submit_text(text)
+            return
         async with self._starting:  # sentences one after the other: the second must find the task of the first
             await self._start(text, source=source)
 
@@ -1652,7 +1675,7 @@ class SkydiveAppSession:
 
     def _on_global_esc(self, is_double: bool) -> None:
         """Called on the asyncio loop when the user presses physical Esc on macOS."""
-        busy = (not self.runtime.is_idle) or (self._asr_in_flight > 0)
+        busy = (not self.runtime.is_idle) or (self._asr_in_flight > 0) or bool(getattr(self._realtime, "busy", False))
         if not busy and not is_double:
             return
         print(f"[ESC] Physical {'double-' if is_double else ''}Esc detected -> stopping immediately", flush=True)

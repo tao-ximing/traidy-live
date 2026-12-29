@@ -21,11 +21,12 @@ from __future__ import annotations
 import math
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from ..config import ContextConfig
 from ..types import ScreenFrame, format_ts
+from .old_pictures import small
 
 
 def estimate_text_tokens(text: str) -> int:
@@ -269,53 +270,11 @@ class SharedKVCacheMemory32K:
         sys_tokens = estimate_text_tokens(self.system_prompt)
         total = sys_tokens + sum(self._turn_tokens(t) for t in self._turns)
         high_limit = int(self.input_budget * self.cfg.evict_high_ratio)
-        target_limit = int(self.input_budget * self.cfg.evict_target_ratio)
 
         if total <= high_limit:
             return False
 
-        pin_end = self._pinned_prefix_end_index()
-
-        # Remove previous compaction summary pair (if present right at `pin_end`) before recalculating
-        if (
-            pin_end + 1 < len(self._turns)
-            and self._turns[pin_end].tag == "compaction_summary_user"
-            and self._turns[pin_end + 1].tag == "compaction_summary_assistant"
-        ):
-            total -= self._turn_tokens(self._turns[pin_end]) + self._turn_tokens(self._turns[pin_end + 1])
-            del self._turns[pin_end : pin_end + 2]
-
-        evicted_objs: list[MemoryTurn] = []
-        idx = pin_end
-        # Never evict the newest user turn (at len - 1); always pop matched (user, assistant) pairs to preserve alternation.
-        keep_tail = 1
-        while total > target_limit and idx + 2 <= len(self._turns) - keep_tail:
-            t = self._turns[idx]
-            if t.role == "user" and self._turns[idx + 1].role == "assistant":
-                pair = self._turns[idx : idx + 2]
-                total -= self._turn_tokens(pair[0]) + self._turn_tokens(pair[1])
-                del self._turns[idx : idx + 2]
-                evicted_objs.extend(pair)
-            else:
-                break
-
-        if not evicted_objs:
-            return False
-
-        if self.cfg.compact_evicted_summary:
-            for turn in evicted_objs:
-                self._archived_lines.append(_compact_turn_snippet(turn))
-            # Keep archived history bounded in RAM while preserving most recent compacted events
-            if len(self._archived_lines) > 200:
-                self._archived_lines = self._archived_lines[-200:]
-            summary_pair = self._build_compaction_pair()
-            self._turns[pin_end:pin_end] = summary_pair
-
-        self._evicted_turns += len(evicted_objs)
-        self._eviction_events += 1
-        self._prefix_epoch += 1
-        self._needs_prefill = True
-        return True
+        return self._compact_to_target(total, keep_tail=1)
 
     def should_idle_rollover(self) -> bool:
         """True if context crossed the proactive idle rollover ratio (e.g. 85% of 128K) after output stops."""
@@ -353,23 +312,48 @@ class SharedKVCacheMemory32K:
         idle_limit = int(self.input_budget * self.cfg.rollover_idle_ratio)
         if total < idle_limit:
             return False
-        return self._compact_to_target(total)
+        return self._compact_to_target(total, keep_tail=2)
 
-    def _compact_to_target(self, total: int) -> bool:
+    def _shrink_old_pictures(self, pin_end: int) -> int:
+        """Pictures before the last `full_pictures` become small. Returns the tokens this saves. Only where the history is cut
+        anyway: every change makes the engine read again all that comes after it."""
+        if self.cfg.old_picture_edge <= 0:
+            return 0
+        whole, saved = max(1, self.cfg.full_pictures), 0
+        for i in range(len(self._turns) - 1, pin_end - 1, -1):
+            turn = self._turns[i]
+            frames = turn.all_frames()
+            old = max(0, len(frames) - whole)
+            whole = max(0, whole - len(frames))
+            if old:
+                shown = [*(small(f, self.cfg.old_picture_edge) for f in frames[:old]), *frames[old:]]
+                smaller = replace(turn, frame=shown[0], extra_frames=shown[1:])
+                less = self._turn_tokens(turn) - self._turn_tokens(smaller)
+                if less > 0:  # otherwise the history would change for nothing
+                    self._turns[i] = smaller
+                    saved += less
+        return saved
+
+    def _compact_to_target(self, total: int, *, keep_tail: int) -> bool:
+        """Makes room: first the old pictures become small, then the oldest turns go into the summary.
+        `keep_tail`: how many of the newest turns stay in any case (1: the question just asked, 2: the last question and its answer)."""
         target_limit = int(self.input_budget * self.cfg.evict_target_ratio)
         pin_end = self._pinned_prefix_end_index()
+        saved = self._shrink_old_pictures(pin_end)
+        total -= saved
+        summary: list[MemoryTurn] = []
         if (
             pin_end + 1 < len(self._turns)
             and self._turns[pin_end].tag == "compaction_summary_user"
             and self._turns[pin_end + 1].tag == "compaction_summary_assistant"
         ):
-            total -= self._turn_tokens(self._turns[pin_end]) + self._turn_tokens(self._turns[pin_end + 1])
+            summary = self._turns[pin_end : pin_end + 2]
+            total -= self._turn_tokens(summary[0]) + self._turn_tokens(summary[1])
             del self._turns[pin_end : pin_end + 2]
 
         evicted_objs: list[MemoryTurn] = []
         idx = pin_end
-        # Keep at least the newest completed (user, assistant) pair; always pop matched pairs to preserve alternation.
-        keep_tail = 2
+        # Always pop matched pairs to preserve alternation.
         while total > target_limit and idx + 2 <= len(self._turns) - keep_tail:
             t = self._turns[idx]
             if t.role == "user" and self._turns[idx + 1].role == "assistant":
@@ -380,15 +364,15 @@ class SharedKVCacheMemory32K:
             else:
                 break
 
-        if not evicted_objs:
-            return False
-
-        if self.cfg.compact_evicted_summary:
+        if evicted_objs and self.cfg.compact_evicted_summary:
             for turn in evicted_objs:
                 self._archived_lines.append(_compact_turn_snippet(turn))
             if len(self._archived_lines) > 200:
                 self._archived_lines = self._archived_lines[-200:]
-            self._turns[pin_end:pin_end] = self._build_compaction_pair()
+            summary = self._build_compaction_pair()
+        self._turns[pin_end:pin_end] = summary  # nothing dropped: the old one goes back to its place
+        if not evicted_objs and not saved:
+            return False
 
         self._evicted_turns += len(evicted_objs)
         self._eviction_events += 1

@@ -344,3 +344,61 @@ Every change to ../mini is a patch of its own in ../desk/mini-patches. ARCHITECT
 - Not tried since: a whole evaluation run on the real desktop. Tried: all tests, the whole chain with a stand-in model and hands that only take notes, the checks of six tasks.
 - Removed: sky_app.sh (choose DeepSeek on the bar instead), publish.sh (the folder is the published repository itself), and what nothing calls any more: loop.sh, live_agent.py, holo_stream.py, ocr_server.py and others of desk-agent; Android, the arena and the pictures of mini.
 - Paths in older entries are those of their time.
+
+## v0.38 · Gemini Live operates, Gemini Flash thinks
+- Added: the model `gemini-live`. One model hears, sees and acts over an open line, another (gemini-3.8-flash, later gemini-4-helium) is asked when something has to be worked out. The way of working is that of Qura, which exists only for the Mac; hands, boundaries, bar and log are ours. Structure: ARCHITECTURE.md, "A model that operates by itself".
+- Added: windows are read as text (UI Automation), and controls are found by their names. Before, everything but commands went by places in the picture. Only this model uses it so far.
+- Added: sending, deleting and buying wait for the user's word (this model only). Qura has dropped that.
+- Added: the user's own click or key stops this model at once.
+- Changed boundary: with this model the sound goes to Google as well, and sound and picture go all the time it is on, not only with a question. "Sound stays on this computer" holds for the other models only.
+- Format: `POST /v1/brains` takes `thinker`; `session.brains` and `brain.used` have `hears`, and `thinker` if there is one; `agent.doing` has `what: step`; new kinds in journal.jsonl (`live.*`, `operator.*`); `[prices.*]` in config.toml may have `audio_in`, `image_in`, `audio_out`.
+- Changed: comtypes moved from eval/vendor to voice/vendor, because the program itself needs it now.
+- Different from Qura: the second model finds what has no name; the mouse does not glide; commands can be run; typed words go with the text of the window.
+- The default stays Qwen4 until this has been run for real.
+- Tried: once for real by the user, two minutes in the menu of Dota 2. It hears, answers, clicks and stops at the user's mouse; it misses small labels and says "done" when it is not. Numbers in ARCHITECTURE.md.
+- Changed after that run: the service remembers 16000 tokens at most (it was billed for 70000 with each step); what the model still says after the summary of a task is no longer shown.
+- A second real run (four minutes, screen at 1920x1080) missed the same labels and faces: a smaller screen was not the answer, though a drawn menu had said so.
+- Changed after that: what has no name in the window's text is looked for by gemini-3.8-flash in a picture 1920 wide (was: by the live model itself, 1280 wide); after a click the picture has a red cross where it landed; "completed" is held against the picture when only the picture can prove it; pictures are kept (`frames/`: found, clicked, checked); when Google's spending cap is reached the user is told and nothing is tried again. With real services on pictures of real pages: 19 of 20 hit, none wrong, about 4 s for a click (was 0.7 s).
+- Decided: this line uses Gemini models only.
+- Changed: the second model is gemini-4-helium instead of gemini-3.8-flash, at the user's wish the quicker one of Helium and Hydrogen (3.8 and 4.0 s, 8 of 8 each).
+- Format: `desktop_act` has no `x`, `y`, `x2`, `y2` any more while there is a `thinker`; new kinds `operator.find` and `operator.check`; `model.call` has `call` `find` and `check`.
+- A third real run (3.5 minutes, Dota 2): everything it clicked was the right thing, but it was slow, and Google's spending cap ended it. Numbers in ARCHITECTURE.md.
+- Changed after that, for speed: keys that follow each other wait 0.06 s instead of 0.75 s where there is no text to watch, and a last key only until the picture changes; "completed" is no longer checked when nothing was looked for in the picture; a place that was found is remembered while the picture around it stays the same. Not run for real yet.
+- Format: `operator.find` has `remembered`. After a key that another key follows, the result is `visual` and does not say whether the key had an effect.
+- Open: 0.75 s of waiting after a click where there is no text to watch; a first search takes 3 to 6 s; it may click although told only to look; it sometimes only talks instead of beginning; any touch of the mouse ends the task, which is too strict in a game.
+- Not tried: windows with readable text, for which this way of working is made; typed words; asking before sending, deleting and buying.
+- Not known: the prices of gemini-3.8-flash and gemini-4-helium (the cost is logged as unknown).
+
+## v0.39 · Holo finds the words
+- Added: four more models to choose, `deepseek+holo`, `helium+holo`, `live+holo`, `live+holo+helium`: the same cloud models, with the small local Holo-3.1-4B finding places by the words that stand on them. Started with one of them, the bar offers all cloud models with it and without. Made so that the user could compare them. Structure: ARCHITECTURE.md, "A small local model that finds words".
+- Decided: Holo never moves a click to a place where the words have not been read again. It takes similar words for each other, and it never says that something is not there.
+- Overturned: "it hits nearly everything that has words". That was measured on English pages. Of small Chinese words it finds between half and nine tenths, by the kind of page (ARCHITECTURE.md).
+- Fixed: when the user spoke while keys were still to be pressed, these were left out as intended, but the rest of the same answer was carried out, so "Combo cast on the dummy" was said although nothing had been pressed (DeepSeek, Dota 2, 2026-12-25). Now the rest is left out, too, and the next step comes at once instead of after a check.
+- Changed: started with a cloud model, the program no longer loads Qwen4 (it takes the whole graphics card); the bar then offers cloud models only.
+- Format: an action may be `click X Y "words"` (also double_click, right_click); `POST /v1/brains` takes `pointer`; `desktop_act` has `words`, and `x`, `y` again with live+holo; new kinds `pointer.place`, `pointer.none`; `operator.find` has `words` and `by`.
+- Tried with the real services on drawn and public pages only, no click carried out on this computer: all four work; with live+holo+helium a thing with words is clicked 1.0 to 2.1 s after the words (about 4 s before). Not run for real.
+- Not what the user had in mind with DeepSeek + Holo: DeepSeek is still asked at every step, so it gets no quicker. See the end of that section in ARCHITECTURE.md.
+- Decided by the user on 2026-12-25: models are not joined. One model does a whole task, as before, by default Qwen4. What v0.38 and v0.39 added stays in the program and is used only when it is chosen. What was tried, and what was only read about: 踩坑记录.md, section 26.
+
+## v0.40 · qura: a folder of its own
+- Moved, at the user's wish: the way of working after Qura (v0.38) lay in four folders of mini. All of it is in `qura` now, beside `mini`: 13 files from mini/src/skydive_agent, no_ears.py from voice, its tests, and Qura's licence. How it works has not changed; in the moved files only the imports are different.
+- Changed: mini no longer knows it. A session looks up the dialect of its model in `skydive_session.OPERATORS`; voice/mini_serve.py plugs qura in (`qura/plug.py`, which also has what stood in the session for it). mini runs without qura, as in the evaluation.
+- Changed: a model that operates by itself is refused (`POST /v1/brains`, 400) where nothing is plugged in for it. The model before stays in use.
+- Tried: the real server with a made-up Gemini Live on this computer: one typed sentence, one command, the task closed as it should. Not run for real.
+
+## Measured, nothing changed in the program: is the thing to click in a list made without a model? · 2026-12-25
+- The user's idea: circle everything on the screen, then let a small decision model pick. `eval/candidates.py` tests the first half only: OmniParser V2's detector (`omniparser-v2-icon-detect-v3` in the registry, MIT) and the text recognition of Windows, on 12 saved screens with 161 targets marked by eye beforehand. Line set beforehand: 90 %.
+- 155 of 161 = 96 % are in the list (detector alone 94 %, text alone 45 %); windows and web 99 %, Dota 2 93 %. Above the line.
+- But only about 65 of the 161 have a name that can be used; of the 75 found targets without words none has. A model that only reads cannot pick the others. A list has 227 places (median), in 5 of 12 screens more than the 255 that Jev takes; cut there, one more target is lost. Details and limits in 踩坑记录 section 27.
+
+## v0.41 · three ideas from FlashCUA, measured, none switched on; three errors fixed · 2026-12-29
+- Added, switched off (`repeat_hold_ms = 0`; 4000 switches it on): when the model wants to do the same action again and the screen has not answered the first one, it waits until 4 s after the first. If the screen changes meanwhile, the second is left out and the model sees the new screen (mini: agent/repeats.py). On 2026-12-24 Connect, the choice of the account and Continue had each been clicked twice. Structure: ARCHITECTURE.md, v0.34.
+- Measured with Qwen4 on a drawn shop page whose cart shows a click at once, after 1.6 or after 3 s (voice/check/slow_page.py, 3 runs of each case). Slow page: too many clicks in 15 of 18 runs before, in 1 of 18 now (there the check had it click about 100 pixels beside, which does not count as the same place). Quick page, one click wanted: right 6 of 6 both ways, 1.6 s each. Price: on a quick page the second click that is really wanted comes later, 5.8 s instead of 2.1 for the task, once in a row of them. The line set beforehand said that quick pages must not take longer in all; they took 29.1 s instead of 17.4, so it stays off. Not tried by voice on real pages.
+- Format: `action.result` may have `error` "not repeated: …" and "left out: …".
+- Fixed: an action that was not carried out counted as a repetition, so that two of them brought the slow check.
+- Fixed (upstream): cutting the history with nothing left to drop deleted its summary.
+- Fixed: when a task was stopped, actions that had been left out because the user had said something more stood in the history as done.
+- Added, switched off: old pictures become small when the history is cut (`old_picture_edge`, `full_pictures`). Below the lines set beforehand.
+- Not adopted: Basalt 0.11.0, and a larger spare of video memory. Numbers: ARCHITECTURE.md, "Where the time goes"; 踩坑记录 section 28.
+- Overturned: "a new picture takes longer the more pictures the conversation holds". Other programs on the computer were the reason.
+- Added for measuring: voice/check/replay.py (plays a recorded session again), take_vram.py (a program that takes video memory), slow_page.py (a page that answers late).

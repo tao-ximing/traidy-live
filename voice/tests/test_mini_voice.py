@@ -74,8 +74,46 @@ def test_a_cloud_model_is_offered_only_with_its_key():
     here = brains.offered("http://127.0.0.1:5", "qwen4-basalt", {})
     assert [b["name"] for b in here] == ["qwen", "qwen-live"] and here[0]["base_url"] == "http://127.0.0.1:5/v1" and "api_key" not in here[0]
     more = brains.offered("http://127.0.0.1:5", "q", {"GEMINI_API_KEY": "k", "DEEPSEEK_API_KEY": " "})
-    assert [b["name"] for b in more] == ["qwen", "qwen-live", "gemini", "gemini-lite"] and more[2]["api_key"] == "k"
+    assert [b["name"] for b in more] == ["qwen", "qwen-live", "gemini", "gemini-lite", "gemini-live"] and more[2]["api_key"] == "k"
     assert brains.DEFAULT in brains.NAMES and all(b["base_url"].startswith("https://") for b in more[2:])
+
+
+def test_without_the_local_model_only_those_away_are_offered():
+    names = [b["name"] for b in brains.away({"DEEPSEEK_API_KEY": "k", "GEMINI_API_KEY": "k"})]
+    assert names[0] == "deepseek" and "gemini-live" in names and not {b[0] for b in brains.LOCAL} & set(names) and brains.away({}) == []
+
+
+def test_the_small_model_that_finds_places_goes_with_every_cloud_model():
+    both = {"DEEPSEEK_API_KEY": "k", "GEMINI_API_KEY": "k"}
+    found = {b["name"]: b for b in brains.pointed("http://127.0.0.1:5", both)}
+    assert list(found) == ["deepseek+holo", "helium+holo", "live+holo", "live+holo+helium"] and set(found) <= set(brains.NAMES)
+    assert all(b["pointer"] == "http://127.0.0.1:5" and b["api_key"] == "k" and "Holo" in b["title"] for b in found.values())
+    assert "thinker" not in found["live+holo"] and found["live+holo+helium"]["thinker"] and "pointer" not in brains.away(both)[0]
+    assert [b["name"] for b in brains.pointed("x", {"DEEPSEEK_API_KEY": "k"})] == ["deepseek+holo"]
+
+
+@pytest.mark.parametrize(("name", "loaded", "first"), [("qwen", ["q4"], "qwen"), ("deepseek", [], "deepseek"), ("deepseek+holo", ["h4"], "deepseek+holo"), ("live+holo", ["h4"], "deepseek+holo"), ("gemini-live", [], "gemini-live")])
+def test_only_what_is_needed_is_loaded_on_this_computer(monkeypatch, name, loaded, first):
+    import contextlib
+    import run
+    up = []
+
+    @contextlib.contextmanager
+    def service(key, folder, **more):
+        up.append(key)
+        yield "http://127.0.0.1:5", key
+    monkeypatch.setattr(run, "service", service)
+    monkeypatch.setattr(mini_voice, "first_picture", lambda *engine: None)
+    for key in ("DEEPSEEK_API_KEY", "GEMINI_API_KEY"):
+        monkeypatch.setenv(key, "k")
+    with contextlib.ExitStack() if hasattr(contextlib, "ExitStack") else mini_voice.ExitStack() as stack:
+        offer = [b["name"] for b in mini_voice.models_up(stack, name)]
+    assert up == loaded and offer[0] == first and name in offer and ("deepseek" in offer) is (name != "gemini-live")
+
+
+def test_a_model_that_hears_by_itself_needs_nothing_of_this_computer():
+    alone = brains.hearing({"GEMINI_API_KEY": "k"})
+    assert [b["name"] for b in alone] == ["gemini-live"] and alone[0]["thinker"] and brains.hearing({}) == [] and "gemini-live" in brains.NAMES
 
 
 def test_the_shell_knows_every_dialect_that_is_offered():

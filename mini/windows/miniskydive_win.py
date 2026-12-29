@@ -1104,7 +1104,9 @@ class MiniSkydiveWindowsClient:
             elif kind == "brain":
                 self._show_brains(getattr(self, "_brains", []), payload.get("name"))
                 if self.talk is not None:
-                    self.talk.does("brain", payload["title"] + ("，截图会发到它的服务器；之前的对话没有带过去" if payload.get("away") else "，在这台电脑上"))
+                    self.talk.does("brain", payload["title"] + (
+                        "，声音和画面会一直发到它的服务器；之前的对话没有带过去" if payload.get("hears") else
+                        "，截图会发到它的服务器；之前的对话没有带过去" if payload.get("away") else "，在这台电脑上"))
             elif kind == "doing" and self.talk is not None:
                 self.talk.does(*payload)
             elif kind == "ripple":

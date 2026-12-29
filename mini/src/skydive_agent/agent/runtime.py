@@ -54,8 +54,10 @@ from ..context.originals import Originals, office_documents
 from ..llm.client import Cut, DualModeLLM
 from ..llm.live import LiveLLM
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
+from .pointing import Pointing
 from .prompts import build_system_prompt
 from .reflector import PostActionReflector
+from .repeats import ANSWERED, Acted, Go, before_repeating, carried_out
 from .said import MORE, Said, answer_in, just_said, means_go_on, means_stop, not_stopped, taken_up_again
 
 EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
@@ -64,6 +66,9 @@ _EARLY_PARTIAL_SAFE_VERBS = _OVERLAY_VERBS | frozenset({
     "say", "open_app", "open_url", "move", "click", "double_click", "scroll", "wait", "noop",
 })
 _UNDONE = "not done: the user has just said something more"
+_AFTER_IT = "left out: written before the screen had answered"
+_VOID = (_UNDONE, ANSWERED, _AFTER_IT)
+_MAY_REPEAT = _OVERLAY_VERBS | {"say", "done", "noop", "escalate", "wait", "scroll", "move"}  # twice does no harm, or is meant
 _FAST_OUTPUT = (
     "Emit exactly one GUI command, or stream the full sequence of screen overlay lines followed by done, "
     'or reply with `say "..."` + `done` (never output `noop` to a direct user request). No thinking or prose.'
@@ -113,7 +118,10 @@ class SkyDiveRuntime:
         self._told = False  # has the user heard anything since they last spoke or a command last ran?
         self._stopped_goal: str | None = None  # what "go on" means
         self._reading: asyncio.Task[ScreenFrame | None] | None = None  # the screen, read while the user is still speaking
+        self._plain: ScreenFrame | None = None  # the picture after the last action, without the red cross
+        self._seen: ScreenFrame | None = None  # the last picture a model was shown, without it too; a newer one may have come since
         self._asked: dict[str, Any] = {}  # which step and picture the running model call is about
+        self._pointing = Pointing(lambda: self.cfg.llm.pointer if self.cfg.agent.coord_space == "pixel" else "", self.journal.write)
         if hasattr(self.llm, "on_call"):
             self.llm.on_call = self._note_call
         self.reflector = PostActionReflector(self.llm)
@@ -344,12 +352,31 @@ class SkyDiveRuntime:
             changes = "\n".join(filter(None, [changes, "[OPENED FOR THE USER]", *rows]))
         return replace(result, changes=changes, showed=showed)
 
+    def operator_begins(self) -> None:
+        """A model that operates by itself (../qura) begins a task: its files are kept like those of any other."""
+        self.originals.begin()
+        self._opened = {}
+        self._keeping = asyncio.create_task(asyncio.to_thread(self.originals.look))
+
+    async def operator_command(self, command: str, step: int) -> BashExecResult:
+        """One command of such a model, with the same boundaries, copies and log as every command."""
+        result = await self._run_command(command, step)
+        self.journal.write("bash.output", step=step, **asdict(result))
+        self.history.log_bash(result.command, exit_code=result.exit_code, elapsed_ms=result.elapsed_ms, stdout=result.stdout, stderr=result.stderr, blocked=result.blocked)
+        return result
+
+    async def operator_changed(self, goal: str) -> str:
+        """Which files are not as they were before its task, for the user; empty when none."""
+        return await asyncio.to_thread(self.originals.summary, goal)
+
     async def _picture_of(self, result: BashExecResult, step: int) -> ScreenFrame | None:
         """The screen after a command that brought a window to it. Without it the model hears of the window and cannot see it."""
         if not result.showed:
             return None
         await asyncio.sleep(self.cfg.agent.post_action_settle_ms / 1000.0)
         frame, fresh = await self._capture_post_action_frame(f"after_command_{step}", fresh_after=time.time())
+        if fresh and frame is not None:
+            self._seen = frame
         return frame if fresh else None
 
     def _with_open_windows(self, result: ActionResult) -> ActionResult:
@@ -392,7 +419,14 @@ class SkyDiveRuntime:
     def _about_to_ask(self, step: int, frame: ScreenFrame | None) -> None:
         self._asked = {"step": step}
         if frame is not None:
+            self._seen = self._plain if self._plain is not None and self._plain.seq == frame.seq else frame
             self._asked.update(picture=frame.seq, picture_age_ms=round((time.time() - frame.ts) * 1000))
+
+    def _in_view(self, frame: ScreenFrame | None) -> ScreenFrame | None:
+        """What the model that decides goes by, as it was taken: the red cross for that model may lie on what is looked for next.
+        Asked without a new picture it goes by the last one."""
+        plain = self._latest_frame
+        return plain if frame is None or (plain is not None and plain.seq == frame.seq and plain.width == frame.width) else frame
 
     def _note_call(self, record: dict[str, Any]) -> None:
         count = tokens(record.pop("usage", None) or {})
@@ -598,6 +632,25 @@ class SkyDiveRuntime:
         self._notify_frame_sync(saved, label)
         return saved
 
+    async def _look(self) -> ScreenFrame | None:
+        """The screen as it is now, only to compare it: it gets no number and is not kept. None: there is none, or the user has stopped it."""
+        if self._cancel_event.is_set():
+            return None
+        try:
+            if self._fresh_frame_provider is not None:
+                got = self._fresh_frame_provider(self._frame_seq + 1)
+                got = await got if inspect.isawaitable(got) else got
+                if got is not None:
+                    return got
+            if self._frame_provider is not None:
+                return await asyncio.to_thread(self._frame_provider, self._frame_seq + 1)
+            if self.cfg.agent.auto_capture_screen:
+                return await asyncio.to_thread(self._capture_native_screen, max_edge=self.cfg.agent.watch_max_edge,
+                                               jpeg_quality=self.cfg.agent.jpeg_quality, seq=self._frame_seq + 1)
+        except Exception as exc:
+            print(f"[SCREEN] could not look whether the screen has changed: {exc}", flush=True)
+        return None
+
     async def _capture_post_action_frame(
         self,
         label: str,
@@ -703,6 +756,15 @@ class SkyDiveRuntime:
         else:
             self._resume_event.set()
 
+    async def _until_heard(self) -> None:
+        """Nothing is done while the user is speaking: it may be "stop"."""
+        while not self._resume_event.is_set():
+            try:
+                await asyncio.wait_for(self._resume_event.wait(), timeout=6.0)
+            except TimeoutError:
+                if not self.vad.in_speech:  # a long sentence is heard to its end
+                    self._resume_event.set()
+
     def _drop_queued_partial(self) -> None:
         """Forget a queued partial and cancel its re-submission if that has not started a run yet."""
         self._pending_partial_text = None
@@ -749,6 +811,7 @@ class SkyDiveRuntime:
         for llm in (self.cfg.llm, getattr(self.llm, "cfg", self.cfg.llm)):
             llm.dialect, llm.base_url, llm.model = brain.dialect, brain.base_url.rstrip("/"), brain.model
             llm.api_key_value, llm.api_key_cleared = brain.api_key, not brain.api_key
+            llm.thinker, llm.pointer = getattr(brain, "thinker", ""), getattr(brain, "pointer", "")
         if hasattr(self.llm, "_dedup_checked"):
             self.llm._dedup_checked, self.llm._dedup_enabled = False, False
             self.llm._uploaded_img_keys.clear()
@@ -1241,6 +1304,7 @@ class SkyDiveRuntime:
             return 0
 
         try:
+            acted: Acted | None = None
             while step < self.cfg.agent.max_steps_per_task:
                 if self._cancel_event.is_set():
                     final_status = "stopped"
@@ -1321,7 +1385,7 @@ class SkyDiveRuntime:
                         f"{frame_info}\n"
                         f"{_res_note(attach_frame)}"
                         f"Step: {step}/{self.cfg.agent.max_steps_per_task}\n"
-                        + _FAST_OUTPUT
+                        + _FAST_OUTPUT + self._pointing.note
                     )
                 elif step == 1:
                     attach_frame = initial_frame
@@ -1331,7 +1395,7 @@ class SkyDiveRuntime:
                         f"New user request ({source}): {goal}\n{answer_in(goal)}\n"
                         f"{_res_note(attach_frame)}"
                         f"Step: {step}/{self.cfg.agent.max_steps_per_task}\n"
-                        + _FAST_OUTPUT
+                        + _FAST_OUTPUT + self._pointing.note
                     )
                 elif not from_reflect:
                     # Fast closed-loop continuation: feed the freshly captured post-action screenshot
@@ -1377,7 +1441,7 @@ class SkyDiveRuntime:
                         f"{post_action_stale_note}{stream_notes}"
                         f"{plan_line}"
                         "Inspect the latest screenshot and stream updates. If complete, emit `done \"brief summary\"`. "
-                        + _FAST_OUTPUT
+                        + _FAST_OUTPUT + self._pointing.note
                     )
                     pending_fast_summary = ""
                 else:
@@ -1423,7 +1487,7 @@ class SkyDiveRuntime:
                         f"{post_action_stale_note}{stream_notes}"
                         f"Execute the planner's next_action_plan: {active_plan}"
                         f"{recall_block}"
-                        + _FAST_OUTPUT
+                        + _FAST_OUTPUT + self._pointing.note
                     )
                     recalled_history = ""
 
@@ -1458,6 +1522,8 @@ class SkyDiveRuntime:
                     action_messages = self.memory.messages()
 
                 self._about_to_ask(step, latest_attached)
+                seen = self._seen
+                self._pointing.look(self._in_view(latest_attached))
                 words_then = len(self._said)
                 parser = LineActionParser()
                 raw_chunks: list[str] = []
@@ -1465,21 +1531,21 @@ class SkyDiveRuntime:
                 cmd_queue: asyncio.Queue[tuple[ActionCommand, int] | None] = asyncio.Queue()  # and how many sentences it was chosen with
 
                 async def executor_worker() -> None:
+                    nonlocal acted
+                    left_out = -1  # what was chosen with no more sentences than this is void
+                    held = -1  # an action chosen with that many sentences was not repeated: the rest of that answer is void as well
                     while True:
                         item = await cmd_queue.get()
                         if item is None:
                             return
                         cmd, words_known = item
-                        while not self._resume_event.is_set():
-                            try:
-                                await asyncio.wait_for(self._resume_event.wait(), timeout=6.0)
-                            except TimeoutError:
-                                if not self.vad.in_speech:  # a long sentence is heard to its end
-                                    self._resume_event.set()
+                        await self._until_heard()
                         if self._cancel_event.is_set():
                             continue
-                        if len(self._said) > words_known and cmd.verb.lower() not in ("say", "noop", "done", "escalate", "wait"):
-                            # Chosen before the user's last sentence: it may be just what that corrects.
+                        if words_known <= left_out or (len(self._said) > words_known and cmd.verb.lower() not in ("say", "noop", "done", "escalate", "wait")):
+                            # Chosen before the user's last sentence: it may be just what that corrects. The rest of that answer
+                            # goes with it: "done" and "it is cast" are not true then.
+                            left_out = words_known
                             step_results.append(ActionResult(command=cmd, ok=False, error=_UNDONE))
                             continue
                         if early_partial and cmd.verb.lower() not in _EARLY_PARTIAL_SAFE_VERBS:
@@ -1492,6 +1558,29 @@ class SkyDiveRuntime:
                             )
                             step_results.append(res)
                             continue
+                        if words_known <= held:
+                            step_results.append(ActionResult(command=cmd, ok=False, error=_AFTER_IT))
+                            continue
+                        cmd = await self._pointing.placed(cmd)
+                        if self._cancel_event.is_set():  # stopped while the place was looked for
+                            continue
+                        how, hold_s = Go.NOW, self.cfg.agent.repeat_hold_ms / 1000.0
+                        may_wait = hold_s > 0 and cmd.verb not in _MAY_REPEAT
+                        if may_wait:
+                            how = await before_repeating(acted, step, cmd, seen, self._look, hold_s)
+                            await self._until_heard()
+                            if self._cancel_event.is_set():
+                                continue
+                            if len(self._said) > words_known:  # the user spoke while it waited
+                                left_out = words_known
+                                step_results.append(ActionResult(command=cmd, ok=False, error=_UNDONE))
+                                continue
+                            if how is Go.LATE and acted is not None:
+                                held = words_known
+                                acted = acted.held_back(time.monotonic(), hold_s)
+                                step_results.append(ActionResult(command=cmd, ok=False, error=ANSWERED))
+                                await self._emit("action.result", step=step, **step_results[-1].to_dict())
+                                continue
                         await self._emit("action.emit", step=step, raw=cmd.raw, verb=cmd.verb, args=cmd.args)
                         if cmd.verb == "wait":
                             # Event-driven interruptible wait:
@@ -1526,6 +1615,8 @@ class SkyDiveRuntime:
                             )
                         else:
                             res = self._with_open_windows(await self.executor.execute(cmd, self._latest_frame))
+                            if may_wait and res.ok:
+                                acted = carried_out(acted, step, cmd, seen, time.monotonic(), how)
                         step_results.append(res)
                         await self._emit("action.result", step=step, **res.to_dict())
                         if cmd.verb == "say" and str(cmd.args.get("text", "")).strip():
@@ -1557,7 +1648,7 @@ class SkyDiveRuntime:
                     worker.cancel()
                     await asyncio.gather(worker, return_exceptions=True)
                     # Lossless interrupt commit: record already-executed lines so KV cache & action state stay intact!
-                    executed_lines = [r.command.raw for r in step_results if r.command.verb != "noop"]
+                    executed_lines = [r.command.raw for r in step_results if r.command.verb != "noop" and r.error not in _VOID]
                     partial_reply = (
                         "\n".join(executed_lines) + "\n# interrupted by user"
                         if executed_lines
@@ -1646,7 +1737,7 @@ class SkyDiveRuntime:
                 had_overlay = any(r.command.verb in _OVERLAY_VERBS for r in step_results)
                 any_overlay_executed_in_task |= had_overlay
                 is_pure_wait = bool(step_results) and all(r.command.verb == "wait" for r in step_results)
-                fast_escalated = any(r.command.verb == "escalate" for r in step_results)
+                fast_escalated = any(r.command.verb == "escalate" and r.error not in _VOID for r in step_results)
                 if had_gui_action:
                     any_gui_executed_in_task = True
                 if had_gui_action and not is_pure_wait and self.cfg.agent.post_action_settle_ms > 0 and not self.cfg.agent.dry_run:
@@ -1670,6 +1761,7 @@ class SkyDiveRuntime:
                     )
                 marker_pt: tuple[int, int] | None = None
                 if post_frame is not None and had_gui_action and not is_pure_wait:
+                    self._plain = post_frame
                     post_frame, marker_pt = self._annotate_pointer_marker(
                         post_frame,
                         step_results,
@@ -1677,7 +1769,7 @@ class SkyDiveRuntime:
                     )
                 burst_action_results.extend(step_results)
 
-                step_signature = "|".join(r.command.raw.strip().lower() for r in step_results)
+                step_signature = "|".join(r.command.raw.strip().lower() for r in step_results if r.error not in _VOID)  # what was not done is no repetition
                 if is_pure_wait:
                     # Consecutive `wait` steps are normal when observing live motion; allow extended fast observation
                     # while frames are actively changing so slow reflection never interrupts mid-animation.
@@ -1697,7 +1789,7 @@ class SkyDiveRuntime:
                     cycle_len = _detect_cycle(recent_signatures) if had_gui_action else 0
                     repeated_same_action = cycle_len > 0
 
-                fast_emitted_done = any(r.command.verb == "done" for r in step_results)
+                fast_emitted_done = any(r.command.verb == "done" and r.error not in _VOID for r in step_results)
                 fast_stopped = (
                     (not step_results)
                     or fast_emitted_done
@@ -2127,6 +2219,7 @@ class SkyDiveRuntime:
             await asyncio.gather(self._prefill_task, return_exceptions=True)
             self._prefill_task = None
         await self.stop_current(reason="shutdown")
+        await self._pointing.aclose()
         self.journal.write("session.end", requests=self._user_request_count, uptime_s=round(time.time() - self._started_at, 1))
         if self._owns_llm:
             if hasattr(self.llm, "aclose"):

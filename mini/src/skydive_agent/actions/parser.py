@@ -216,6 +216,25 @@ def _parse_overlay(verb: str, body: str, line: str) -> ActionCommand | None:
     return ActionCommand(verb=verb, args=args, raw=line)
 
 
+_CLICK = re.compile(r"^(click|double_click|right_click)\s+([(\[]?\s*-?[\d.]+)\s*[\s,，]\s*(-?[\d.]+\s*[)\]]?)(?:\s+(left|right|middle)\b)?\s*(?=[\"'])(.*)$", re.I | re.DOTALL)
+_QUOTED = re.compile(r"""\"((?:[^\"\\]|\\.)*)\"|'((?:[^'\\]|\\.)*)'""", re.DOTALL)
+
+
+def _click_with_words(line: str) -> ActionCommand | None:
+    """`click 470 30 "Heroes"`: the words that stand on the thing, for the model that finds places by them (agent/pointing.py)."""
+    whole = _CLICK.match(line)
+    quoted = _QUOTED.match(whole[5]) if whole else None
+    if whole is None or quoted is None:
+        return None
+    try:
+        x, y = _parse_xy(whole[2], whole[3])
+    except ValueError:
+        return None
+    words = " ".join(unescape(quoted[1] if quoted[1] is not None else quoted[2]).split())
+    args: dict = {"x": x, "y": y, **({"button": whole[4].lower()} if whole[4] and whole[1].lower() == "click" else {}), **({"words": words} if words else {})}
+    return ActionCommand(verb=whole[1].lower(), args=args, raw=line)
+
+
 def parse_action_line(raw_line: str) -> ActionCommand | None:
     line = _clean_line(raw_line)
     if not line or line.startswith("#") or line.startswith("```"):
@@ -256,6 +275,8 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
             return ActionCommand(verb=norm_verb, args={"text": text}, raw=line)
         return None
 
+    if (click := _click_with_words(line)) is not None:
+        return click
     try:
         tokens = shlex.split(line)
     except ValueError:

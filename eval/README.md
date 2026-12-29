@@ -25,6 +25,7 @@ cd eval
 | `sky.py`、`fenced_server.py` | 接 MiniSkydive 的每个命令；它的命令行只能碰题目的文件夹 |
 | `desk.py`、`edge.py`、`file_box.py`、`person_watch.py` | 桌面上的边界：不碰你的窗口、文件夹和文档，浏览器只用单独的空白 Edge |
 | `base.py`、`excel.py`、`docs.py`、`files.py`、`web.py`、`games` | 题目和判分 |
+| `candidates.py` | 另一件事，不属于五十题：不用大模型，只靠检测和文字识别，要点的东西在不在清单里 |
 | `prove.py`、`prove_web.py` | 检查判分本身：没做时必须不过，做对了必须全过（会打开 Office） |
 
-`vendor/comtypes` 是别人的代码（MIT，许可证在旁边的 `dist-info` 里），用来读屏幕上的控件。
+`../voice/vendor/comtypes` 是别人的代码（MIT，许可证在旁边的 `dist-info` 里），用来读屏幕上的控件。

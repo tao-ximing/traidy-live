@@ -76,6 +76,8 @@ class ScreenFrame:
     def estimate_image_tokens(self, default_tokens: int = 900) -> int:
         if self.width > 0 and self.height > 0:
             pixels = self.width * self.height
+            if pixels < 160_000:  # an old screen made small (context/old_pictures.py)
+                return pixels // 900 + 16
             # Qwen4 reads about one token per 1,000 pixels (measured: 1280x720 about 900, 1920x1080 about 2,100).
             return max(512, min(1600, pixels // 600), pixels // 960)
         return default_tokens

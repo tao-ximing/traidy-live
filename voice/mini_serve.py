@@ -1,7 +1,8 @@
 """The server of our MiniSkydive (../mini) for the voice session: with our ears (sky_ears.py) and the user's private programs left alone.
 
-Arguments as for sky_ears.py; mini_voice.py starts it. Every click and key is checked before it is sent: chats, mail, notes, the AI apps
-and terminals are not operated (protect.py); the user opened browsers and Steam up for sessions like this one.
+Arguments as for sky_ears.py, and --no-ears when the model hears by itself (../qura/no_ears.py); mini_voice.py starts it.
+Every click and key is checked before it is sent: chats, mail, notes, the AI apps and terminals are not operated (protect.py); the user opened
+browsers and Steam up for sessions like this one.
 Every command is checked too: it leaves the files of those programs, passwords, accounts, disks and protection alone, and deletes whole folders
 only into the recycle bin."""
 import ctypes
@@ -81,15 +82,22 @@ def guard(session, windows, types, protect) -> None:
 
 def main() -> None:
     os.environ["DESK_PERSONAL"] = "1"  # read by protect.py when it is imported
-    sys.modules["models"] = SimpleNamespace(resolve=lambda *key: sky_ears.resolve(*key))  # this Python cannot read the registry itself
-    import sky_ears
+    sys.path += [str(HERE / "vendor"), str(HERE.parent)]  # comtypes, with which ../qura reads the text of windows; and ../qura itself
+    if "--no-ears" in sys.argv:
+        sys.argv.remove("--no-ears")
+        from qura import no_ears as ears
+    else:
+        sys.modules["models"] = SimpleNamespace(resolve=lambda *key: ears.resolve(*key))  # this Python cannot read the registry itself
+        import sky_ears as ears
     import protect
+    from qura import plug
     from skydive_agent import types
     from skydive_agent.actions import bash_tool, windows_executor
     from skydive_agent.api import skydive_session
     guard_commands(bash_tool)
     guard(skydive_session, windows_executor, types, protect)
-    sky_ears.main()
+    plug.plug(may_read=lambda window: not protect.is_protected(window))  # the user's private programs are not read either
+    ears.main()
 
 
 if __name__ == "__main__":
